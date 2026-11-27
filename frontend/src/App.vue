@@ -7,6 +7,7 @@ import {
   MessagesSquareIcon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
+  SettingsIcon,
 } from "@lucide/vue";
 
 import { Badge } from "@/components/ui/badge";
@@ -16,13 +17,15 @@ import { useKbStore } from "@/stores/kb";
 import ChatView from "@/views/ChatView.vue";
 import DocumentsView from "@/views/DocumentsView.vue";
 import KnowledgeBasesView from "@/views/KnowledgeBasesView.vue";
+import SettingsView from "@/views/SettingsView.vue";
 
-type PageKey = "chat" | "knowledge-bases" | "documents";
+type PageKey = "chat" | "knowledge-bases" | "documents" | "settings";
 
 const pages: { key: PageKey; label: string; icon: Component }[] = [
   { key: "chat", label: "AI 问答", icon: MessagesSquareIcon },
   { key: "knowledge-bases", label: "知识库", icon: LibraryIcon },
   { key: "documents", label: "文档管理", icon: FileTextIcon },
+  { key: "settings", label: "模型设置", icon: SettingsIcon },
 ];
 
 const kbStore = useKbStore();
@@ -91,14 +94,25 @@ onMounted(() => {
         </button>
       </nav>
 
-      <div v-if="!collapsed && kbStore.status" class="border-t p-3 text-xs text-muted-foreground">
+      <button
+        v-if="!collapsed && kbStore.status"
+        type="button"
+        class="flex flex-col gap-1.5 border-t p-3 text-left text-xs text-muted-foreground transition-colors hover:bg-secondary/50"
+        @click="selectPage('settings')"
+      >
         <div class="flex items-center justify-between gap-1">
-          <span>模型</span>
+          <span>对话</span>
           <Badge :variant="kbStore.status.llmConfigured ? 'secondary' : 'outline'">
             {{ kbStore.status.llmConfigured ? kbStore.status.llmModel : "未配置" }}
           </Badge>
         </div>
-      </div>
+        <div class="flex items-center justify-between gap-1">
+          <span>检索</span>
+          <Badge :variant="kbStore.status.embeddingConfigured ? 'secondary' : 'outline'">
+            {{ kbStore.status.embeddingConfigured ? "混合向量" : "纯关键词" }}
+          </Badge>
+        </div>
+      </button>
     </aside>
 
     <!-- Main workspace -->
@@ -111,13 +125,14 @@ onMounted(() => {
       </div>
 
       <main class="flex min-h-0 flex-1 flex-col overflow-y-auto">
-        <ChatView v-if="activePage === 'chat'" />
+        <ChatView v-if="activePage === 'chat'" @open-settings="selectPage('settings')" />
         <KnowledgeBasesView
           v-else-if="activePage === 'knowledge-bases'"
           @open-documents="selectPage('documents')"
           @open-chat="selectPage('chat')"
         />
-        <DocumentsView v-else />
+        <DocumentsView v-else-if="activePage === 'documents'" />
+        <SettingsView v-else />
       </main>
     </div>
 

@@ -135,3 +135,42 @@ class MessageOut(ApiModel):
 
 class AskRequest(ApiModel):
     question: str = Field(min_length=1, max_length=4000)
+
+
+class ModelSettingsOut(ApiModel):
+    llm_base_url: str
+    llm_model: str
+    llm_api_key_set: bool
+    llm_api_key_masked: str
+    llm_configured: bool
+    embedding_base_url: str
+    embedding_model: str
+    embedding_api_key_set: bool
+    embedding_api_key_masked: str
+    embedding_configured: bool
+    retrieval_top_k: int
+    retrieval_min_score: float
+
+
+class ModelSettingsUpdate(ApiModel):
+    llm_base_url: str | None = Field(default=None, max_length=500)
+    llm_api_key: str | None = Field(default=None, max_length=500)
+    llm_model: str | None = Field(default=None, max_length=200)
+    embedding_base_url: str | None = Field(default=None, max_length=500)
+    embedding_api_key: str | None = Field(default=None, max_length=500)
+    embedding_model: str | None = Field(default=None, max_length=200)
+    retrieval_top_k: int | None = Field(default=None, ge=1, le=20)
+    retrieval_min_score: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class ModelTestRequest(ApiModel):
+    target: Literal["llm", "embedding"]
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    model: str | None = Field(default=None, max_length=200)
+
+
+class ModelTestResponse(ApiModel):
+    ok: bool
+    message: str
+    dimension: int | None = None

@@ -70,6 +70,12 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_documents_kb_id ON documents(kb_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id, chunk_index);
 CREATE INDEX IF NOT EXISTS idx_chunks_kb_id ON chunks(kb_id);
@@ -107,3 +113,25 @@ class Database:
             raise
         finally:
             conn.close()
+
+    def load_settings_overrides(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def save_settings_overrides(self, updates: dict[str, str]) -> None:
+        if not updates:
+            return
+        now = utc_now()
+        with self.connect() as conn:
+            for key, value in updates.items():
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, now),
+                )

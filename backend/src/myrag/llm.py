@@ -7,6 +7,8 @@ from typing import Protocol
 
 import httpx
 
+from myrag.config import is_local_model_url
+
 
 class LLMNotConfiguredError(RuntimeError):
     """未配置必要的 LLM 或 Embedding 参数。"""
@@ -45,10 +47,45 @@ def l2_normalize(vector: Sequence[float]) -> list[float]:
     return [float(v / norm) for v in vector]
 
 
+def _build_headers(api_key: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
 class OpenAICompatibleClient:
     """统一 OpenAI 兼容客户端（支持 DeepSeek、OpenAI、Ollama、硅基流动等）。"""
 
     def __init__(
+        self,
+        *,
+        llm_base_url: str,
+        llm_api_key: str,
+        llm_model: str,
+        embedding_base_url: str = "",
+        embedding_api_key: str = "",
+        embedding_model: str = "",
+    ) -> None:
+        self.llm_base_url = ""
+        self.llm_api_key = ""
+        self.llm_model = ""
+        self.embedding_base_url = ""
+        self.embedding_api_key = ""
+        self.embedding_model = ""
+        self.update_config(
+            llm_base_url=llm_base_url,
+            llm_api_key=llm_api_key,
+            llm_model=llm_model,
+            embedding_base_url=embedding_base_url,
+            embedding_api_key=embedding_api_key,
+            embedding_model=embedding_model,
+        )
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
+        )
+
+    def update_config(
         self,
         *,
         llm_base_url: str,
@@ -64,24 +101,29 @@ class OpenAICompatibleClient:
         self.embedding_base_url = (embedding_base_url or llm_base_url).strip().rstrip("/")
         self.embedding_api_key = (embedding_api_key or llm_api_key).strip()
         self.embedding_model = embedding_model.strip()
-        self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
-        )
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    def _require_llm_ready(self) -> None:
+        if not (self.llm_base_url and self.llm_model):
+            raise LLMNotConfiguredError("未配置对话模型地址或模型名称，请在「模型设置」中填写")
+        if not self.llm_api_key and not is_local_model_url(self.llm_base_url):
+            raise LLMNotConfiguredError("未配置对话模型 API Key，请在「模型设置」中填写")
+
+    def _require_embedding_ready(self) -> None:
+        if not (self.embedding_base_url and self.embedding_model):
+            raise LLMNotConfiguredError("未配置向量模型地址或模型名称")
+        if not self.embedding_api_key and not is_local_model_url(self.embedding_base_url):
+            raise LLMNotConfiguredError("未配置向量模型 API Key")
+
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
-        if not (self.embedding_base_url and self.embedding_api_key and self.embedding_model):
-            raise LLMNotConfiguredError("未配置 Embedding 模型或密钥")
+        self._require_embedding_ready()
 
         url = f"{self.embedding_base_url}/embeddings"
-        headers = {
-            "Authorization": f"Bearer {self.embedding_api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = _build_headers(self.embedding_api_key)
         vectors: list[list[float]] = []
         batch_size = 32
         for start in range(0, len(texts), batch_size):
@@ -115,14 +157,10 @@ class OpenAICompatibleClient:
         temperature: float = 0.2,
         max_tokens: int = 2048,
     ) -> str:
-        if not (self.llm_base_url and self.llm_api_key and self.llm_model):
-            raise LLMNotConfiguredError("未配置 LLM 模型或密钥，请先在 .env 中填写 LLM_API_KEY")
+        self._require_llm_ready()
 
         url = f"{self.llm_base_url}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.llm_api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = _build_headers(self.llm_api_key)
         payload = {
             "model": self.llm_model,
             "messages": list(messages),
@@ -155,14 +193,10 @@ class OpenAICompatibleClient:
         temperature: float = 0.2,
         max_tokens: int = 2048,
     ) -> AsyncIterator[str]:
-        if not (self.llm_base_url and self.llm_api_key and self.llm_model):
-            raise LLMNotConfiguredError("未配置 LLM 模型或密钥，请先在 .env 中填写 LLM_API_KEY")
+        self._require_llm_ready()
 
         url = f"{self.llm_base_url}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.llm_api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = _build_headers(self.llm_api_key)
         payload = {
             "model": self.llm_model,
             "messages": list(messages),

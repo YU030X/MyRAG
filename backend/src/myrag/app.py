@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 
 from myrag.chat import ask, ask_stream
-from myrag.config import Settings, get_settings
+from myrag.config import Settings, get_settings, mask_secret
 from myrag.db import Database, utc_now
 from myrag.ingestion import (
     NotFoundError,
@@ -37,6 +37,10 @@ from myrag.models import (
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
     MessageOut,
+    ModelSettingsOut,
+    ModelSettingsUpdate,
+    ModelTestRequest,
+    ModelTestResponse,
     SearchCandidateOut,
     SearchRequest,
     SearchResponse,
@@ -74,6 +78,30 @@ def _row_to_conv(row: Any) -> ConversationOut:
     )
 
 
+def _settings_to_out(s: Settings) -> ModelSettingsOut:
+    return ModelSettingsOut(
+        llm_base_url=s.llm_base_url,
+        llm_model=s.llm_model,
+        llm_api_key_set=bool(s.llm_api_key.strip()),
+        llm_api_key_masked=mask_secret(s.llm_api_key),
+        llm_configured=s.llm_configured,
+        embedding_base_url=s.embedding_base_url,
+        embedding_model=s.embedding_model,
+        embedding_api_key_set=bool(s.embedding_api_key.strip()),
+        embedding_api_key_masked=mask_secret(s.embedding_api_key),
+        embedding_configured=s.embedding_configured,
+        retrieval_top_k=s.retrieval_top_k,
+        retrieval_min_score=s.retrieval_min_score,
+    )
+
+
+def _validate_optional_http_url(url: str, label: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if cleaned and not cleaned.startswith(("http://", "https://")):
+        raise HTTPException(status_code=422, detail=f"{label} 必须以 http:// 或 https:// 开头")
+    return cleaned
+
+
 def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -90,18 +118,20 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg.ensure_dirs()
         db.init_schema()
+        active_cfg = cfg.apply_overrides(db.load_settings_overrides())
         owned_client = llm_client is None
         client: LLMClient = llm_client or OpenAICompatibleClient(
-            llm_base_url=cfg.llm_base_url,
-            llm_api_key=cfg.llm_api_key,
-            llm_model=cfg.llm_model,
-            embedding_base_url=cfg.effective_embedding_base_url,
-            embedding_api_key=cfg.effective_embedding_api_key,
-            embedding_model=cfg.embedding_model,
+            llm_base_url=active_cfg.llm_base_url,
+            llm_api_key=active_cfg.llm_api_key,
+            llm_model=active_cfg.llm_model,
+            embedding_base_url=active_cfg.effective_embedding_base_url,
+            embedding_api_key=active_cfg.effective_embedding_api_key,
+            embedding_model=active_cfg.embedding_model,
         )
-        app.state.settings = cfg
+        app.state.settings = active_cfg
         app.state.db = db
         app.state.llm_client = client
+        app.state.owns_llm_client = owned_client
         try:
             yield
         finally:
@@ -136,6 +166,127 @@ def create_app(
             embedding_model=s.embedding_model,
             data_dir=str(s.data_dir),
         )
+
+    @app.get("/api/settings", response_model=ModelSettingsOut)
+    async def get_model_settings(request: Request) -> ModelSettingsOut:
+        return _settings_to_out(request.app.state.settings)
+
+    @app.put("/api/settings", response_model=ModelSettingsOut)
+    async def update_model_settings(
+        body: ModelSettingsUpdate, request: Request
+    ) -> ModelSettingsOut:
+        s: Settings = request.app.state.settings
+        database: Database = request.app.state.db
+        updates: dict[str, str] = {}
+
+        if body.llm_base_url is not None:
+            cleaned = _validate_optional_http_url(body.llm_base_url, "对话模型地址")
+            if not cleaned:
+                raise HTTPException(status_code=422, detail="对话模型地址不能为空")
+            updates["llm_base_url"] = cleaned
+        if body.llm_api_key is not None:
+            updates["llm_api_key"] = body.llm_api_key.strip()
+        if body.llm_model is not None:
+            model_name = body.llm_model.strip()
+            if not model_name:
+                raise HTTPException(status_code=422, detail="对话模型名称不能为空")
+            updates["llm_model"] = model_name
+
+        if body.embedding_base_url is not None:
+            updates["embedding_base_url"] = _validate_optional_http_url(
+                body.embedding_base_url, "向量模型地址"
+            )
+        if body.embedding_api_key is not None:
+            updates["embedding_api_key"] = body.embedding_api_key.strip()
+        if body.embedding_model is not None:
+            updates["embedding_model"] = body.embedding_model.strip()
+
+        if body.retrieval_top_k is not None:
+            updates["retrieval_top_k"] = str(body.retrieval_top_k)
+        if body.retrieval_min_score is not None:
+            updates["retrieval_min_score"] = str(body.retrieval_min_score)
+
+        database.save_settings_overrides(updates)
+        new_cfg = s.apply_overrides(updates)
+        request.app.state.settings = new_cfg
+
+        client = request.app.state.llm_client
+        if isinstance(client, OpenAICompatibleClient):
+            client.update_config(
+                llm_base_url=new_cfg.llm_base_url,
+                llm_api_key=new_cfg.llm_api_key,
+                llm_model=new_cfg.llm_model,
+                embedding_base_url=new_cfg.effective_embedding_base_url,
+                embedding_api_key=new_cfg.effective_embedding_api_key,
+                embedding_model=new_cfg.embedding_model,
+            )
+        return _settings_to_out(new_cfg)
+
+    @app.post("/api/settings/test", response_model=ModelTestResponse)
+    async def test_model_connection(body: ModelTestRequest, request: Request) -> ModelTestResponse:
+        s: Settings = request.app.state.settings
+        if not request.app.state.owns_llm_client:
+            injected: LLMClient = request.app.state.llm_client
+            try:
+                if body.target == "llm":
+                    await injected.chat([{"role": "user", "content": "ping"}], max_tokens=8)
+                    return ModelTestResponse(ok=True, message="对话模型连接正常")
+                vecs = await injected.embed(["connection test"])
+                dim = len(vecs[0]) if vecs else 0
+                return ModelTestResponse(
+                    ok=True, message=f"向量模型连接正常（维度 {dim}）", dimension=dim
+                )
+            except (LLMNotConfiguredError, LLMRequestError) as exc:
+                return ModelTestResponse(ok=False, message=str(exc))
+
+        if body.target == "llm":
+            base_url = _validate_optional_http_url(
+                body.base_url if body.base_url is not None else s.llm_base_url,
+                "对话模型地址",
+            )
+            api_key = (body.api_key if body.api_key is not None else s.llm_api_key).strip()
+            model = (body.model if body.model is not None else s.llm_model).strip()
+            probe = OpenAICompatibleClient(
+                llm_base_url=base_url,
+                llm_api_key=api_key,
+                llm_model=model,
+            )
+            try:
+                await probe.chat([{"role": "user", "content": "ping"}], max_tokens=8)
+                return ModelTestResponse(ok=True, message=f"对话模型 {model} 连接正常")
+            except (LLMNotConfiguredError, LLMRequestError) as exc:
+                return ModelTestResponse(ok=False, message=str(exc))
+            finally:
+                await probe.aclose()
+
+        emb_url = _validate_optional_http_url(
+            body.base_url if body.base_url is not None else s.effective_embedding_base_url,
+            "向量模型地址",
+        )
+        emb_key = (
+            body.api_key if body.api_key is not None else s.effective_embedding_api_key
+        ).strip()
+        emb_model = (body.model if body.model is not None else s.embedding_model).strip()
+        probe = OpenAICompatibleClient(
+            llm_base_url=emb_url,
+            llm_api_key=emb_key,
+            llm_model=s.llm_model,
+            embedding_base_url=emb_url,
+            embedding_api_key=emb_key,
+            embedding_model=emb_model,
+        )
+        try:
+            vecs = await probe.embed(["connection test"])
+            dim = len(vecs[0]) if vecs else 0
+            return ModelTestResponse(
+                ok=True,
+                message=f"向量模型 {emb_model} 连接正常（维度 {dim}）",
+                dimension=dim,
+            )
+        except (LLMNotConfiguredError, LLMRequestError) as exc:
+            return ModelTestResponse(ok=False, message=str(exc))
+        finally:
+            await probe.aclose()
 
     # --- Knowledge Bases -----------------------------------------------------
 

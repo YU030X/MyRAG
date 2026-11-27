@@ -13,6 +13,10 @@ import { citationIdMap, renderMarkdown } from "@/lib/markdown";
 import { useChatStore } from "@/stores/chat";
 import { useKbStore } from "@/stores/kb";
 
+const emit = defineEmits<{
+  openSettings: [];
+}>();
+
 const kbStore = useKbStore();
 const chatStore = useChatStore();
 
@@ -152,8 +156,11 @@ function startNewChat(): void {
       >
         <div class="mx-auto flex w-full max-w-3xl flex-col gap-5">
           <Alert v-if="kbStore.status && !kbStore.status.llmConfigured">
-            <AlertDescription>
-              尚未配置 <code>LLM_API_KEY</code>，请先在项目 <code>.env</code> 中配置对话模型密钥后再提问。
+            <AlertDescription class="flex flex-wrap items-center justify-between gap-2">
+              <span>尚未配置对话模型密钥，请配置模型地址与 API Key 后再提问。</span>
+              <Button variant="outline" size="sm" type="button" @click="emit('openSettings')">
+                前往模型设置
+              </Button>
             </AlertDescription>
           </Alert>
 

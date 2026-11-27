@@ -8,7 +8,7 @@
 - **开箱即用，无登录门槛**：无账号系统、无密码、无 ACL；启动即直接管理知识库、导入资料并问答。
 - **多格式解析与精准定位**：支持 Markdown（标题路径 + 行区间）、TXT（行区间）、PDF（页号）、DOCX（段落/表格行）以及网页 URL 导入。
 - **混合检索与优雅降级**：配置 Embedding 模型时自动启用「SQLite FTS5 BM25 + 向量余弦」RRF 融合检索；未配置 Embedding 时自动退化为 FTS5 关键词检索（支持中文 `jieba` 分词 + 保留 `gpt-4`、`error_code` 等复合技术标识）。
-- **通用 OpenAI 兼容接口**：Chat 与 Embedding 均支持自定义 `base_url` / `api_key` / `model`，兼容 DeepSeek、OpenAI、硅基流动、Ollama 等服务。
+- **通用 OpenAI 兼容接口 + 网页实时设置**：Chat 与 Embedding 均支持自定义 `base_url` / `api_key` / `model`，兼容 DeepSeek、OpenAI、硅基流动、Ollama 等服务；可在网页端「模型设置」页直接修改、测试连接并热更新生效，持久化保存于 SQLite。
 - **实时流式问答与可点击引用**：SSE 逐 token 流式输出回答，句末 `[n]` 内联引用可点击展开原文片段与来源定位。
 
 ## 快速开始

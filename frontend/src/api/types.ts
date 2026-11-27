@@ -6,6 +6,45 @@ export interface SystemStatus {
   dataDir: string;
 }
 
+export interface ModelSettings {
+  llmBaseUrl: string;
+  llmModel: string;
+  llmApiKeySet: boolean;
+  llmApiKeyMasked: string;
+  llmConfigured: boolean;
+  embeddingBaseUrl: string;
+  embeddingModel: string;
+  embeddingApiKeySet: boolean;
+  embeddingApiKeyMasked: string;
+  embeddingConfigured: boolean;
+  retrievalTopK: number;
+  retrievalMinScore: number;
+}
+
+export interface ModelSettingsUpdate {
+  llmBaseUrl?: string;
+  llmApiKey?: string;
+  llmModel?: string;
+  embeddingBaseUrl?: string;
+  embeddingApiKey?: string;
+  embeddingModel?: string;
+  retrievalTopK?: number;
+  retrievalMinScore?: number;
+}
+
+export interface ModelTestRequest {
+  target: "llm" | "embedding";
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}
+
+export interface ModelTestResponse {
+  ok: boolean;
+  message: string;
+  dimension: number | null;
+}
+
 export interface KnowledgeBase {
   id: string;
   name: string;

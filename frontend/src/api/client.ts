@@ -4,6 +4,10 @@ import type {
   DocumentItem,
   KnowledgeBase,
   MessageItem,
+  ModelSettings,
+  ModelSettingsUpdate,
+  ModelTestRequest,
+  ModelTestResponse,
   SearchResponse,
   SystemStatus,
 } from "./types";
@@ -36,6 +40,11 @@ function jsonInit(method: string, body: unknown): RequestInit {
 
 export const api = {
   getStatus: () => request<SystemStatus>("/api/status"),
+  getSettings: () => request<ModelSettings>("/api/settings"),
+  updateSettings: (payload: ModelSettingsUpdate) =>
+    request<ModelSettings>("/api/settings", jsonInit("PUT", payload)),
+  testModelConnection: (payload: ModelTestRequest) =>
+    request<ModelTestResponse>("/api/settings/test", jsonInit("POST", payload)),
 
   // Knowledge Bases
   listKbs: () => request<KnowledgeBase[]>("/api/knowledge-bases"),

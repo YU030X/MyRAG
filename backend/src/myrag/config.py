@@ -2,8 +2,42 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+OVERRIDABLE_KEYS = frozenset(
+    {
+        "llm_base_url",
+        "llm_api_key",
+        "llm_model",
+        "embedding_base_url",
+        "embedding_api_key",
+        "embedding_model",
+        "retrieval_top_k",
+        "retrieval_min_score",
+    }
+)
+
+
+def is_local_model_url(url: str) -> bool:
+    """本地 OpenAI 兼容服务（如 Ollama / LM Studio）通常无需密钥。"""
+    raw = url.strip()
+    if not raw:
+        return False
+    host = urlsplit(raw).hostname
+    return host in _LOCAL_HOSTS
+
+
+def mask_secret(secret: str) -> str:
+    cleaned = secret.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 8:
+        return "****"
+    return f"{cleaned[:3]}...{cleaned[-4:]}"
 
 
 class Settings(BaseSettings):
@@ -48,7 +82,9 @@ class Settings(BaseSettings):
     @property
     def llm_configured(self) -> bool:
         return bool(
-            self.llm_api_key.strip() and self.llm_base_url.strip() and self.llm_model.strip()
+            self.llm_base_url.strip()
+            and self.llm_model.strip()
+            and (self.llm_api_key.strip() or is_local_model_url(self.llm_base_url))
         )
 
     @property
@@ -61,11 +97,25 @@ class Settings(BaseSettings):
 
     @property
     def embedding_configured(self) -> bool:
+        base_url = self.effective_embedding_base_url
         return bool(
             self.embedding_model.strip()
-            and self.effective_embedding_base_url
-            and self.effective_embedding_api_key
+            and base_url
+            and (self.effective_embedding_api_key or is_local_model_url(base_url))
         )
+
+    def apply_overrides(self, overrides: dict[str, str]) -> Settings:
+        patch: dict[str, object] = {}
+        for key, value in overrides.items():
+            if key not in OVERRIDABLE_KEYS:
+                continue
+            if key == "retrieval_top_k":
+                patch[key] = max(1, min(20, int(value)))
+            elif key == "retrieval_min_score":
+                patch[key] = max(0.0, min(1.0, float(value)))
+            else:
+                patch[key] = value
+        return self.model_copy(update=patch)
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

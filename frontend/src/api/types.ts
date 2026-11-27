@@ -1,0 +1,115 @@
+export interface SystemStatus {
+  llmConfigured: boolean;
+  llmModel: string;
+  embeddingConfigured: boolean;
+  embeddingModel: string;
+  dataDir: string;
+}
+
+export interface KnowledgeBase {
+  id: string;
+  name: string;
+  description: string;
+  documentCount: number;
+  chunkCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentItem {
+  id: string;
+  kbId: string;
+  title: string;
+  sourceType: string;
+  sourceUrl: string | null;
+  status: string;
+  errorMessage: string | null;
+  chunkCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChunkItem {
+  id: string;
+  chunkIndex: number;
+  headingPath: string[];
+  text: string;
+  locator: Record<string, unknown>;
+  hasEmbedding: boolean;
+}
+
+export interface CitationItem {
+  citationId: string;
+  displayLabel: string;
+  docId: string;
+  documentTitle: string;
+  chunkId: string;
+  locator: Record<string, unknown>;
+  quote: string;
+}
+
+export interface ConversationItem {
+  id: string;
+  kbIds: string[];
+  title: string | null;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessageItem {
+  id: string;
+  conversationId: string;
+  role: "user" | "assistant";
+  content: string;
+  citations: CitationItem[];
+  insufficientEvidence: boolean;
+  createdAt: string;
+}
+
+export interface SearchCandidate {
+  chunkId: string;
+  docId: string;
+  kbId: string;
+  documentTitle: string;
+  chunkIndex: number;
+  text: string;
+  locator: Record<string, unknown>;
+  vectorScore: number | null;
+  keywordScore: number | null;
+  fusionScore: number;
+}
+
+export interface SearchResponse {
+  mode: "hybrid" | "keyword";
+  candidates: SearchCandidate[];
+}
+
+export function formatLocatorText(locator: Record<string, unknown>): string {
+  const type = String(locator.type ?? "");
+  const headingPath = Array.isArray(locator.headingPath)
+    ? locator.headingPath.map(String).filter(Boolean).join(" / ")
+    : "";
+
+  if (type === "markdown" || type === "txt" || type === "text") {
+    const start = locator.startLine;
+    const end = locator.endLine;
+    const lineText = start && end ? `第 ${start}-${end} 行` : "";
+    return [headingPath, lineText].filter(Boolean).join(" · ") || "文本片段";
+  }
+  if (type === "pdf") {
+    return locator.page ? `第 ${locator.page} 页` : "PDF 页面";
+  }
+  if (type === "docx") {
+    const pos = locator.tableIndex
+      ? `表格 ${locator.tableIndex} 第 ${locator.rowIndex} 行`
+      : locator.paragraphIndex
+        ? `第 ${locator.paragraphIndex} 段`
+        : "";
+    return [headingPath, pos].filter(Boolean).join(" · ") || "Word 段落";
+  }
+  if (type === "web") {
+    return headingPath || String(locator.sourceUrl ?? "网页正文");
+  }
+  return "参考片段";
+}

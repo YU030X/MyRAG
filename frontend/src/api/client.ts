@@ -1,0 +1,171 @@
+import type {
+  ChunkItem,
+  ConversationItem,
+  DocumentItem,
+  KnowledgeBase,
+  MessageItem,
+  SearchResponse,
+  SystemStatus,
+} from "./types";
+
+async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    let message = `请求失败 (${response.status})`;
+    try {
+      const body = (await response.json()) as { detail?: string };
+      if (body.detail) message = body.detail;
+    } catch {
+      // keep default status text
+    }
+    throw new Error(message);
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+function jsonInit(method: string, body: unknown): RequestInit {
+  return {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+export const api = {
+  getStatus: () => request<SystemStatus>("/api/status"),
+
+  // Knowledge Bases
+  listKbs: () => request<KnowledgeBase[]>("/api/knowledge-bases"),
+  createKb: (name: string, description: string) =>
+    request<KnowledgeBase>("/api/knowledge-bases", jsonInit("POST", { name, description })),
+  updateKb: (kbId: string, patch: { name?: string; description?: string }) =>
+    request<KnowledgeBase>(`/api/knowledge-bases/${kbId}`, jsonInit("PATCH", patch)),
+  deleteKb: (kbId: string) =>
+    request<void>(`/api/knowledge-bases/${kbId}`, { method: "DELETE" }),
+
+  // Documents
+  listDocuments: (kbId: string, q = "") => {
+    const query = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+    return request<DocumentItem[]>(`/api/knowledge-bases/${kbId}/documents${query}`);
+  },
+  uploadDocument: (kbId: string, file: File, title?: string) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (title && title.trim()) form.append("title", title.trim());
+    return request<DocumentItem>(`/api/knowledge-bases/${kbId}/documents`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  importWeb: (kbId: string, url: string, title?: string) =>
+    request<DocumentItem>(
+      `/api/knowledge-bases/${kbId}/documents/web`,
+      jsonInit("POST", { url, title: title?.trim() || null }),
+    ),
+  getDocumentChunks: (docId: string) =>
+    request<ChunkItem[]>(`/api/documents/${docId}/chunks`),
+  reindexDocument: (docId: string) =>
+    request<DocumentItem>(`/api/documents/${docId}/reindex`, { method: "POST" }),
+  deleteDocument: (docId: string) =>
+    request<void>(`/api/documents/${docId}`, { method: "DELETE" }),
+
+  // Search
+  search: (kbIds: string[], query: string, topK?: number) =>
+    request<SearchResponse>("/api/search", jsonInit("POST", { kbIds, query, topK })),
+
+  // Conversations & Chat
+  listConversations: () => request<ConversationItem[]>("/api/conversations"),
+  createConversation: (kbIds: string[], title?: string) =>
+    request<ConversationItem>(
+      "/api/conversations",
+      jsonInit("POST", { kbIds, title: title?.trim() || null }),
+    ),
+  updateConversation: (convId: string, patch: { title?: string; pinned?: boolean }) =>
+    request<ConversationItem>(`/api/conversations/${convId}`, jsonInit("PATCH", patch)),
+  deleteConversation: (convId: string) =>
+    request<void>(`/api/conversations/${convId}`, { method: "DELETE" }),
+  listMessages: (convId: string) =>
+    request<MessageItem[]>(`/api/conversations/${convId}/messages`),
+  sendMessage: (convId: string, question: string) =>
+    request<MessageItem>(
+      `/api/conversations/${convId}/messages`,
+      jsonInit("POST", { question }),
+    ),
+};
+
+export interface StreamCallbacks {
+  onStage?: (stage: "retrieving" | "generating") => void;
+  onDelta?: (text: string) => void;
+  onDone?: (message: MessageItem) => void;
+  onError?: (message: string) => void;
+}
+
+export async function askMessageStream(
+  convId: string,
+  question: string,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`/api/conversations/${convId}/messages/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question }),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    throw new Error(`请求失败 (${response.status})`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  const processBlock = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const payload = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+    if (eventName === "stage") {
+      const stage = payload.stage;
+      if (stage === "retrieving" || stage === "generating") {
+        callbacks.onStage?.(stage);
+      }
+    } else if (eventName === "delta") {
+      if (typeof payload.text === "string") {
+        callbacks.onDelta?.(payload.text);
+      }
+    } else if (eventName === "done") {
+      callbacks.onDone?.(payload as unknown as MessageItem);
+    } else if (eventName === "error") {
+      callbacks.onError?.(String(payload.message ?? "生成失败"));
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx = buffer.indexOf("\n\n");
+    while (idx !== -1) {
+      const block = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 2);
+      if (block) processBlock(block);
+      idx = buffer.indexOf("\n\n");
+    }
+  }
+  if (buffer.trim()) {
+    processBlock(buffer.trim());
+  }
+}

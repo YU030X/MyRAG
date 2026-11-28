@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 from myrag.app import create_app
+from myrag.llm import LLMNotConfiguredError, LLMRequestError
 
 from tests.conftest import FakeLLMClient
 
@@ -24,7 +27,7 @@ def _parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
     return events
 
 
-def test_chat_json_and_streaming_with_citations(client) -> None:
+def test_chat_json_and_streaming_with_citations(client, monkeypatch) -> None:
     http, fake_llm = client
     kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
     http.post(
@@ -50,13 +53,19 @@ def test_chat_json_and_streaming_with_citations(client) -> None:
     assert len(msg["citations"]) == 1
     assert msg["citations"][0]["documentTitle"] == "policy"
     assert msg["citations"][0]["locator"]["startLine"] == 3
+    assert len(fake_llm.chat_calls) == 1
+    assert fake_llm.embed_calls[-1] == ["加班餐补多少？"]
 
     # 流式 SSE 问答
+    rewritten = "加班餐补每晚的标准是多少？"
+    question = "那每晚呢？"
+    rewrite_chat = AsyncMock(return_value=rewritten)
+    monkeypatch.setattr(fake_llm, "chat", rewrite_chat)
     fake_llm.stream_chunks = ["加班餐补", "为 50 元 [1]。"]
     with http.stream(
         "POST",
         f"/api/conversations/{conv_id}/messages/stream",
-        json={"question": "再确认一次加班餐补"},
+        json={"question": question},
     ) as stream_resp:
         assert stream_resp.status_code == 200
         body = "".join(stream_resp.iter_text())
@@ -69,12 +78,84 @@ def test_chat_json_and_streaming_with_citations(client) -> None:
     done_payload = events[-1][1]
     assert done_payload["content"] == "加班餐补为 50 元 [1]。"
     assert len(done_payload["citations"]) == 1
+    rewrite_chat.assert_awaited_once()
+    assert fake_llm.embed_calls[-1] == [rewritten]
+    assert fake_llm.chat_calls[-1][-1]["content"].endswith(f"问题：{question}")
 
     # 历史记录持久化与会话标题自动生成
     history = http.get(f"/api/conversations/{conv_id}/messages").json()
     assert len(history) == 4
+    assert history[2]["content"] == question
     convs = http.get("/api/conversations").json()
     assert convs[0]["title"] == "加班餐补多少？"
+
+
+@pytest.mark.parametrize(
+    ("rewrite_reply", "question", "expected_query"),
+    [
+        (" 加班餐补标准是多少？ ", "那是多少？", "加班餐补标准是多少？"),
+        (" \n", "加班餐补呢？", "加班餐补呢？"),
+        (LLMRequestError("请求失败"), "加班餐补呢？", "加班餐补呢？"),
+        (LLMNotConfiguredError("未配置模型"), "加班餐补呢？", "加班餐补呢？"),
+    ],
+)
+def test_json_followup_query_rewrite(
+    client, monkeypatch, rewrite_reply, question, expected_query
+) -> None:
+    http, fake_llm = client
+    kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
+    http.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={"file": ("policy.txt", "加班餐补标准为每晚 50 元。".encode(), "text/plain")},
+    )
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+    messages_url = f"/api/conversations/{conv_id}/messages"
+    for previous_question in ("有加班餐补吗？", "加班餐补怎么算？", "加班餐补有上限吗？"):
+        assert http.post(messages_url, json={"question": previous_question}).status_code == 200
+    history = http.get(messages_url).json()
+
+    chat = AsyncMock(side_effect=[rewrite_reply, fake_llm.chat_reply])
+    monkeypatch.setattr(fake_llm, "chat", chat)
+    response = http.post(messages_url, json={"question": question})
+
+    assert response.status_code == 200
+    assert response.json()["citations"]
+    assert fake_llm.embed_calls[-1] == [expected_query]
+    rewrite_call, answer_call = chat.await_args_list
+    assert rewrite_call.kwargs == {"temperature": 0.0, "max_tokens": 200}
+    assert rewrite_call.args[0][1:-1] == [
+        {"role": message["role"], "content": message["content"]} for message in history[-4:]
+    ]
+    assert rewrite_call.args[0][-1] == {"role": "user", "content": question}
+    assert answer_call.args[0][-1]["content"].endswith(f"问题：{question}")
+    assert http.get(messages_url).json()[-2]["content"] == question
+
+
+def test_deleting_knowledge_base_cleans_conversations(client) -> None:
+    http, _ = client
+    removed = http.post("/api/knowledge-bases", json={"name": "待删除"}).json()["id"]
+    kept = http.post("/api/knowledge-bases", json={"name": "保留"}).json()["id"]
+    single = http.post("/api/conversations", json={"kbIds": [removed]}).json()
+    shared = http.post("/api/conversations", json={"kbIds": [removed, kept]}).json()
+    single_url = f"/api/conversations/{single['id']}/messages"
+    shared_url = f"/api/conversations/{shared['id']}/messages"
+    for url in (single_url, shared_url):
+        assert http.post(url, json={"question": "有什么资料？"}).status_code == 200
+    single_messages = http.get(single_url).json()
+    shared_messages = http.get(shared_url).json()
+    before = next(c for c in http.get("/api/conversations").json() if c["id"] == shared["id"])
+
+    assert http.delete(f"/api/knowledge-bases/{removed}").status_code == 204
+    (remaining,) = http.get("/api/conversations").json()
+    assert remaining["id"] == shared["id"]
+    assert remaining["kbIds"] == [kept]
+    assert remaining["updatedAt"] > before["updatedAt"]
+    assert http.get(shared_url).json() == shared_messages
+    assert http.get(single_url).status_code == 404
+    with http.app.state.db.connect() as conn:
+        assert conn.execute(
+            "SELECT id FROM messages WHERE id = ?", (single_messages[0]["id"],)
+        ).fetchone() is None
 
 
 def test_no_evidence_short_circuits_llm(client) -> None:

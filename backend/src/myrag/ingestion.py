@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import uuid
 from pathlib import Path
+from sqlite3 import Connection, Row
 
 import httpx
 import numpy as np
@@ -13,13 +15,16 @@ from myrag.chunker import ChunkData, chunk_document
 from myrag.config import Settings
 from myrag.db import Database, utc_now
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
-from myrag.models import ChunkOut, DocumentOut
+from myrag.models import ChunkOut, DocumentOut, KnowledgeBaseReindexOut
 from myrag.parsers import ParseError, parse_file_bytes, parse_html
 from myrag.tokenizer import tokenize_for_index
 
 
 class NotFoundError(Exception):
     """资源不存在。"""
+
+
+type _EmbeddingResult = tuple[list[bytes | None], int | None, str | None, str | None]
 
 
 def _sanitize_filename(filename: str) -> str:
@@ -54,7 +59,7 @@ async def _compute_embeddings(
     chunks: list[ChunkData],
     settings: Settings,
     llm_client: LLMClient,
-) -> tuple[list[bytes | None], int | None, str | None, str | None]:
+) -> _EmbeddingResult:
     if not settings.embedding_configured or not chunks:
         return [None] * len(chunks), None, None, None
 
@@ -111,42 +116,63 @@ def _store_chunks(
         )
 
 
-async def ingest_file(
-    db: Database,
+def _require_knowledge_base(conn: Connection, kb_id: str) -> None:
+    kb = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
+    if kb is None:
+        raise NotFoundError("知识库不存在")
+
+
+def _check_knowledge_base(db: Database, kb_id: str) -> None:
+    with db.connect() as conn:
+        _require_knowledge_base(conn, kb_id)
+
+
+def _prepare_new_document(
     settings: Settings,
-    llm_client: LLMClient,
+    content: bytes,
     *,
     kb_id: str,
+    doc_id: str,
     filename: str,
-    content: bytes,
-    title: str | None = None,
-) -> DocumentOut:
-    if not content:
-        raise ParseError("上传的文件为空")
+    source_url: str | None,
+    title: str | None,
+) -> tuple[str, str, str, list[ChunkData]]:
+    if source_url is None:
+        parsed = parse_file_bytes(filename, content)
+        doc_title = title or Path(filename).stem or filename
+        rel_path = f"{kb_id}/{doc_id}_{_sanitize_filename(filename)}"
+        empty_chunk_error = "文档切分后没有可用片段"
+    else:
+        parsed = parse_html(content, source_url=source_url)
+        doc_title = title or parsed.detected_title or source_url
+        rel_path = f"{kb_id}/{doc_id}.html"
+        empty_chunk_error = "网页切分后没有可用片段"
 
-    with db.connect() as conn:
-        kb = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
-        if kb is None:
-            raise NotFoundError("知识库不存在")
-
-    parsed = parse_file_bytes(filename, content)
     chunks = chunk_document(parsed)
     if not chunks:
-        raise ParseError("文档切分后没有可用片段")
+        raise ParseError(empty_chunk_error)
 
-    doc_id = str(uuid.uuid4())
-    doc_title = (title or Path(filename).stem or filename).strip()[:200]
-    content_hash = hashlib.sha256(content).hexdigest()
-
-    kb_dir = settings.files_dir / kb_id
-    kb_dir.mkdir(parents=True, exist_ok=True)
-    rel_path = f"{kb_id}/{doc_id}_{_sanitize_filename(filename)}"
     file_path = settings.files_dir / rel_path
+    file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_bytes(content)
+    return parsed.source_type, doc_title.strip()[:200], rel_path, chunks
 
-    embeddings, dim, model_name, embed_error = await _compute_embeddings(
-        chunks, settings, llm_client
-    )
+
+def _insert_document(
+    db: Database,
+    *,
+    kb_id: str,
+    doc_id: str,
+    title: str,
+    source_type: str,
+    source_url: str | None,
+    rel_path: str,
+    content: bytes,
+    chunks: list[ChunkData],
+    embedding_result: _EmbeddingResult,
+) -> DocumentOut:
+    content_hash = hashlib.sha256(content).hexdigest()
+    embeddings, dim, model_name, embed_error = embedding_result
     now = utc_now()
     status = "FAILED" if embed_error else "READY"
 
@@ -161,9 +187,9 @@ async def ingest_file(
             (
                 doc_id,
                 kb_id,
-                doc_title,
-                parsed.source_type,
-                None,
+                title,
+                source_type,
+                source_url,
                 rel_path,
                 content_hash,
                 status,
@@ -186,6 +212,63 @@ async def ingest_file(
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         assert row is not None
         return row_to_document(row)
+
+
+async def _ingest_document(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    kb_id: str,
+    content: bytes,
+    title: str | None,
+    filename: str = "",
+    source_url: str | None = None,
+) -> DocumentOut:
+    doc_id = str(uuid.uuid4())
+    source_type, doc_title, rel_path, chunks = await asyncio.to_thread(
+        _prepare_new_document,
+        settings,
+        content,
+        kb_id=kb_id,
+        doc_id=doc_id,
+        filename=filename,
+        source_url=source_url,
+        title=title,
+    )
+    embedding_result = await _compute_embeddings(chunks, settings, llm_client)
+    return await asyncio.to_thread(
+        _insert_document,
+        db,
+        kb_id=kb_id,
+        doc_id=doc_id,
+        title=doc_title,
+        source_type=source_type,
+        source_url=source_url,
+        rel_path=rel_path,
+        content=content,
+        chunks=chunks,
+        embedding_result=embedding_result,
+    )
+
+
+async def ingest_file(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    kb_id: str,
+    filename: str,
+    content: bytes,
+    title: str | None = None,
+) -> DocumentOut:
+    if not content:
+        raise ParseError("上传的文件为空")
+
+    await asyncio.to_thread(_check_knowledge_base, db, kb_id)
+    return await _ingest_document(
+        db, settings, llm_client, kb_id=kb_id, content=content, title=title, filename=filename
+    )
 
 
 async def fetch_url_bytes(url: str) -> tuple[bytes, str]:
@@ -214,107 +297,53 @@ async def ingest_url(
     url: str,
     title: str | None = None,
 ) -> DocumentOut:
-    with db.connect() as conn:
-        kb = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
-        if kb is None:
-            raise NotFoundError("知识库不存在")
-
+    await asyncio.to_thread(_check_knowledge_base, db, kb_id)
     content, final_url = await fetch_url_bytes(url.strip())
-    parsed = parse_html(content, source_url=final_url)
-    chunks = chunk_document(parsed)
-    if not chunks:
-        raise ParseError("网页切分后没有可用片段")
-
-    doc_id = str(uuid.uuid4())
-    doc_title = (title or parsed.detected_title or final_url).strip()[:200]
-    content_hash = hashlib.sha256(content).hexdigest()
-
-    kb_dir = settings.files_dir / kb_id
-    kb_dir.mkdir(parents=True, exist_ok=True)
-    rel_path = f"{kb_id}/{doc_id}.html"
-    (settings.files_dir / rel_path).write_bytes(content)
-
-    embeddings, dim, model_name, embed_error = await _compute_embeddings(
-        chunks, settings, llm_client
+    return await _ingest_document(
+        db, settings, llm_client, kb_id=kb_id, content=content, title=title, source_url=final_url
     )
-    now = utc_now()
-    status = "FAILED" if embed_error else "READY"
-
-    with db.connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO documents (
-                id, kb_id, title, source_type, source_url, file_path,
-                content_hash, status, error_message, chunk_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                doc_id,
-                kb_id,
-                doc_title,
-                "web",
-                final_url,
-                rel_path,
-                content_hash,
-                status,
-                embed_error,
-                len(chunks),
-                now,
-                now,
-            ),
-        )
-        _store_chunks(
-            conn,
-            doc_id=doc_id,
-            kb_id=kb_id,
-            chunks=chunks,
-            embeddings=embeddings,
-            embedding_dim=dim,
-            embedding_model=model_name,
-        )
-        conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
-        row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-        assert row is not None
-        return row_to_document(row)
 
 
-async def reindex_document(
-    db: Database,
-    settings: Settings,
-    llm_client: LLMClient,
-    *,
-    doc_id: str,
-) -> DocumentOut:
+def _chunk_web(content: bytes, source_url: str | None) -> list[ChunkData]:
+    return chunk_document(parse_html(content, source_url=source_url))
+
+
+def _load_reindex_source(
+    db: Database, settings: Settings, doc_id: str
+) -> tuple[Row, list[ChunkData] | None]:
     with db.connect() as conn:
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         if row is None:
             raise NotFoundError("文档不存在")
 
-    kb_id = row["kb_id"]
     source_type = row["source_type"]
     source_url = row["source_url"]
     rel_path = row["file_path"]
     file_path = settings.files_dir / rel_path if rel_path else None
 
-    if source_type == "web" and source_url and (file_path is None or not file_path.exists()):
-        content, final_url = await fetch_url_bytes(source_url)
-        parsed = parse_html(content, source_url=final_url)
-    else:
-        if file_path is None or not file_path.exists():
-            raise ParseError("原始文件已丢失，无法重建索引")
-        content = file_path.read_bytes()
-        if source_type == "web":
-            parsed = parse_html(content, source_url=source_url)
-        else:
-            ext = {"markdown": ".md", "txt": ".txt", "pdf": ".pdf", "docx": ".docx"}.get(
-                source_type, file_path.suffix
-            )
-            parsed = parse_file_bytes(f"doc{ext}", content)
+    if file_path is None or not file_path.exists():
+        if source_type == "web" and source_url:
+            return row, None
+        raise ParseError("原始文件已丢失，无法重建索引")
 
-    chunks = chunk_document(parsed)
-    embeddings, dim, model_name, embed_error = await _compute_embeddings(
-        chunks, settings, llm_client
+    content = file_path.read_bytes()
+    if source_type == "web":
+        return row, _chunk_web(content, source_url)
+
+    ext = {"markdown": ".md", "txt": ".txt", "pdf": ".pdf", "docx": ".docx"}.get(
+        source_type, file_path.suffix
     )
+    return row, chunk_document(parse_file_bytes(f"doc{ext}", content))
+
+
+def _replace_document_chunks(
+    db: Database,
+    doc_id: str,
+    kb_id: str,
+    chunks: list[ChunkData],
+    embedding_result: _EmbeddingResult,
+) -> DocumentOut:
+    embeddings, dim, model_name, embed_error = embedding_result
     now = utc_now()
     status = "FAILED" if embed_error else "READY"
 
@@ -344,6 +373,71 @@ async def reindex_document(
         return row_to_document(updated)
 
 
+async def reindex_document(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    doc_id: str,
+) -> DocumentOut:
+    row, chunks = await asyncio.to_thread(_load_reindex_source, db, settings, doc_id)
+    if chunks is None:
+        content, final_url = await fetch_url_bytes(row["source_url"])
+        chunks = await asyncio.to_thread(_chunk_web, content, final_url)
+
+    embedding_result = await _compute_embeddings(chunks, settings, llm_client)
+    return await asyncio.to_thread(
+        _replace_document_chunks, db, doc_id, row["kb_id"], chunks, embedding_result
+    )
+
+
+def _list_document_ids(db: Database, kb_id: str) -> list[str]:
+    with db.connect() as conn:
+        _require_knowledge_base(conn, kb_id)
+        rows = conn.execute(
+            "SELECT id FROM documents WHERE kb_id = ? ORDER BY created_at ASC",
+            (kb_id,),
+        ).fetchall()
+    return [row["id"] for row in rows]
+
+
+def _mark_document_failed(db: Database, doc_id: str, error_message: str) -> DocumentOut:
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE documents SET status = 'FAILED', error_message = ?, updated_at = ? "
+            "WHERE id = ?",
+            (error_message, utc_now(), doc_id),
+        )
+        row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        return row_to_document(row)
+
+
+async def reindex_knowledge_base(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    kb_id: str,
+) -> KnowledgeBaseReindexOut:
+    doc_ids = await asyncio.to_thread(_list_document_ids, db, kb_id)
+    documents: list[DocumentOut] = []
+    for doc_id in doc_ids:
+        try:
+            document = await reindex_document(db, settings, llm_client, doc_id=doc_id)
+        except ParseError as exc:
+            document = await asyncio.to_thread(_mark_document_failed, db, doc_id, str(exc))
+        documents.append(document)
+
+    succeeded = sum(document.status == "READY" for document in documents)
+    return KnowledgeBaseReindexOut(
+        kb_id=kb_id,
+        total=len(documents),
+        succeeded=succeeded,
+        failed=len(documents) - succeeded,
+        documents=documents,
+    )
+
+
 def delete_document(db: Database, settings: Settings, *, doc_id: str) -> None:
     with db.connect() as conn:
         row = conn.execute(
@@ -366,11 +460,25 @@ def delete_document(db: Database, settings: Settings, *, doc_id: str) -> None:
 
 def delete_knowledge_base(db: Database, settings: Settings, *, kb_id: str) -> None:
     with db.connect() as conn:
-        row = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
-        if row is None:
-            raise NotFoundError("知识库不存在")
+        conn.execute("BEGIN IMMEDIATE")
+        _require_knowledge_base(conn, kb_id)
         conn.execute("DELETE FROM chunks_fts WHERE kb_id = ?", (kb_id,))
         conn.execute("DELETE FROM knowledge_bases WHERE id = ?", (kb_id,))
+
+        conversations = conn.execute("SELECT id, kb_ids_json FROM conversations").fetchall()
+        now = utc_now()
+        for conversation in conversations:
+            kb_ids = json.loads(conversation["kb_ids_json"])
+            if kb_id not in kb_ids:
+                continue
+            remaining = [item for item in kb_ids if item != kb_id]
+            if remaining:
+                conn.execute(
+                    "UPDATE conversations SET kb_ids_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(remaining, ensure_ascii=False), now, conversation["id"]),
+                )
+            else:
+                conn.execute("DELETE FROM conversations WHERE id = ?", (conversation["id"],))
 
     kb_dir = settings.files_dir / kb_id
     if kb_dir.exists():

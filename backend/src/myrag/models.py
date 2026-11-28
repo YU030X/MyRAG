@@ -61,6 +61,14 @@ class DocumentOut(ApiModel):
     updated_at: str
 
 
+class KnowledgeBaseReindexOut(ApiModel):
+    kb_id: str
+    total: int
+    succeeded: int
+    failed: int
+    documents: list[DocumentOut]
+
+
 class ChunkOut(ApiModel):
     id: str
     chunk_index: int

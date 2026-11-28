@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
+from sqlite3 import Row
 from typing import Any, Literal
 
 import numpy as np
@@ -54,46 +56,14 @@ async def search_chunks(
         return RetrievalOutput(mode="keyword", candidates=[])
 
     limit = top_k or settings.retrieval_top_k
-    ph = _placeholders(len(unique_kbs))
-
     # 1. FTS5 关键词召回
-    fts_query = build_fts5_query(query)
-    kw_rows: list[tuple[str, float]] = []
-    if fts_query:
-        with db.connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT chunks_fts.chunk_id AS chunk_id, -bm25(chunks_fts) AS kw_score
-                FROM chunks_fts
-                JOIN chunks AS c ON c.id = chunks_fts.chunk_id
-                JOIN documents AS d ON d.id = c.doc_id
-                WHERE chunks_fts MATCH ?
-                  AND chunks_fts.kb_id IN ({ph})
-                  AND d.status = 'READY'
-                ORDER BY bm25(chunks_fts) ASC, c.id ASC
-                LIMIT 20
-                """,
-                [fts_query, *unique_kbs],
-            ).fetchall()
-            kw_rows = [(r["chunk_id"], float(r["kw_score"])) for r in rows]
+    kw_rows = await asyncio.to_thread(_keyword_matches, db, unique_kbs, query)
 
     # 2. 向量召回（若配置了 Embedding 且库中存在匹配向量）
     vec_rows: list[tuple[str, float]] = []
     mode: Literal["hybrid", "keyword"] = "keyword"
     if settings.embedding_configured:
-        with db.connect() as conn:
-            emb_rows = conn.execute(
-                f"""
-                SELECT c.id, c.embedding, c.embedding_dim, c.embedding_model
-                FROM chunks AS c
-                JOIN documents AS d ON d.id = c.doc_id
-                WHERE c.kb_id IN ({ph})
-                  AND d.status = 'READY'
-                  AND c.embedding IS NOT NULL
-                """,
-                unique_kbs,
-            ).fetchall()
-
+        emb_rows = await asyncio.to_thread(_load_embeddings, db, unique_kbs)
         if emb_rows:
             try:
                 q_vecs = await llm_client.embed([query])
@@ -101,28 +71,90 @@ async def search_chunks(
                 q_vecs = []
 
             if q_vecs:
-                q_arr = np.asarray(q_vecs[0], dtype=np.float32)
-                q_dim = q_arr.shape[0]
-                matched_ids: list[str] = []
-                matched_vecs: list[np.ndarray] = []
-                for r in emb_rows:
-                    if r["embedding_dim"] != q_dim:
-                        continue
-                    if r["embedding_model"] and r["embedding_model"] != settings.embedding_model:
-                        continue
-                    matched_ids.append(r["id"])
-                    matched_vecs.append(np.frombuffer(r["embedding"], dtype=np.float32))
+                mode, vec_rows = await asyncio.to_thread(
+                    _score_embeddings, settings, emb_rows, q_vecs[0]
+                )
 
-                if matched_vecs:
-                    mode = "hybrid"
-                    matrix = np.vstack(matched_vecs)
-                    scores = matrix @ q_arr
-                    order = np.argsort(-scores)[:20]
-                    for idx in order:
-                        score = float(scores[idx])
-                        if score >= settings.retrieval_min_score:
-                            vec_rows.append((matched_ids[int(idx)], score))
+    candidates = await asyncio.to_thread(
+        _collect_candidates, db, kw_rows, vec_rows, limit, expand_adjacent
+    )
+    return RetrievalOutput(mode=mode, candidates=candidates)
 
+
+def _keyword_matches(db: Database, kb_ids: list[str], query: str) -> list[tuple[str, float]]:
+    fts_query = build_fts5_query(query)
+    if not fts_query:
+        return []
+
+    ph = _placeholders(len(kb_ids))
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT chunks_fts.chunk_id AS chunk_id, -bm25(chunks_fts) AS kw_score
+            FROM chunks_fts
+            JOIN chunks AS c ON c.id = chunks_fts.chunk_id
+            JOIN documents AS d ON d.id = c.doc_id
+            WHERE chunks_fts MATCH ?
+              AND chunks_fts.kb_id IN ({ph})
+              AND d.status = 'READY'
+            ORDER BY bm25(chunks_fts) ASC, c.id ASC
+            LIMIT 20
+            """,
+            [fts_query, *kb_ids],
+        ).fetchall()
+    return [(r["chunk_id"], float(r["kw_score"])) for r in rows]
+
+
+def _load_embeddings(db: Database, kb_ids: list[str]) -> list[Row]:
+    ph = _placeholders(len(kb_ids))
+    with db.connect() as conn:
+        return conn.execute(
+            f"""
+            SELECT c.id, c.embedding, c.embedding_dim, c.embedding_model
+            FROM chunks AS c
+            JOIN documents AS d ON d.id = c.doc_id
+            WHERE c.kb_id IN ({ph})
+              AND d.status = 'READY'
+              AND c.embedding IS NOT NULL
+            """,
+            kb_ids,
+        ).fetchall()
+
+
+def _score_embeddings(
+    settings: Settings, emb_rows: list[Row], query_vector: list[float]
+) -> tuple[Literal["hybrid", "keyword"], list[tuple[str, float]]]:
+    q_arr = np.asarray(query_vector, dtype=np.float32)
+    q_dim = q_arr.shape[0]
+    matched_ids: list[str] = []
+    matched_vecs: list[np.ndarray] = []
+    for r in emb_rows:
+        if r["embedding_dim"] != q_dim:
+            continue
+        if r["embedding_model"] and r["embedding_model"] != settings.embedding_model:
+            continue
+        matched_ids.append(r["id"])
+        matched_vecs.append(np.frombuffer(r["embedding"], dtype=np.float32))
+
+    if not matched_vecs:
+        return "keyword", []
+
+    scores = np.vstack(matched_vecs) @ q_arr
+    matches: list[tuple[str, float]] = []
+    for idx in np.argsort(-scores)[:20]:
+        score = float(scores[idx])
+        if score >= settings.retrieval_min_score:
+            matches.append((matched_ids[int(idx)], score))
+    return "hybrid", matches
+
+
+def _collect_candidates(
+    db: Database,
+    kw_rows: list[tuple[str, float]],
+    vec_rows: list[tuple[str, float]],
+    limit: int,
+    expand_adjacent: bool,
+) -> list[RetrievedChunk]:
     # 3. RRF 融合
     rrf_k = 60.0
     vec_rank: dict[str, int] = {}
@@ -139,7 +171,7 @@ async def search_chunks(
 
     all_ids = list(dict.fromkeys([*vec_rank.keys(), *kw_rank.keys()]))
     if not all_ids:
-        return RetrievalOutput(mode=mode, candidates=[])
+        return []
 
     fusion_scores: dict[str, float] = {}
     for cid in all_ids:
@@ -245,4 +277,4 @@ async def search_chunks(
                     if len(selected) >= limit:
                         break
 
-    return RetrievalOutput(mode=mode, candidates=selected)
+    return selected

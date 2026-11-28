@@ -73,6 +73,28 @@ def _build_messages(
     return messages
 
 
+async def _rewrite_query(
+    llm_client: LLMClient, history: list[dict[str, str]], question: str
+) -> str:
+    if not history:
+        return question
+
+    messages = [
+        {
+            "role": "system",
+            "content": "根据对话历史，将最后一条用户问题改写成适合检索的独立问句。"
+            "保留提问意图和语言，只输出改写后的问题本身。",
+        },
+        *history[-4:],
+        {"role": "user", "content": question},
+    ]
+    try:
+        rewritten = await llm_client.chat(messages, temperature=0.0, max_tokens=200)
+    except (LLMNotConfiguredError, LLMRequestError):
+        return question
+    return rewritten.strip() or question
+
+
 def _extract_citations(
     answer_text: str,
     candidates: list[RetrievedChunk],
@@ -211,8 +233,9 @@ async def ask(
     question: str,
 ) -> MessageOut:
     kb_ids, title, history = _load_conversation_and_history(db, conv_id)
+    search_query = await _rewrite_query(llm_client, history, question)
     retrieval = await search_chunks(
-        db, settings, llm_client, kb_ids=kb_ids, query=question, expand_adjacent=True
+        db, settings, llm_client, kb_ids=kb_ids, query=search_query, expand_adjacent=True
     )
     if not retrieval.candidates:
         return _persist_turn(
@@ -254,8 +277,9 @@ async def ask_stream(
         return
 
     yield {"event": "stage", "data": {"stage": "retrieving"}}
+    search_query = await _rewrite_query(llm_client, history, question)
     retrieval = await search_chunks(
-        db, settings, llm_client, kb_ids=kb_ids, query=question, expand_adjacent=True
+        db, settings, llm_client, kb_ids=kb_ids, query=search_query, expand_adjacent=True
     )
     if not retrieval.candidates:
         msg = _persist_turn(

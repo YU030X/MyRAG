@@ -22,6 +22,7 @@ from myrag.ingestion import (
     ingest_url,
     list_document_chunks,
     reindex_document,
+    reindex_knowledge_base,
     row_to_document,
 )
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, OpenAICompatibleClient
@@ -35,6 +36,7 @@ from myrag.models import (
     DocumentOut,
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
+    KnowledgeBaseReindexOut,
     KnowledgeBaseUpdate,
     MessageOut,
     ModelSettingsOut,
@@ -367,6 +369,15 @@ def create_app(
     @app.delete("/api/knowledge-bases/{kb_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def remove_kb(kb_id: str, request: Request) -> None:
         delete_knowledge_base(request.app.state.db, request.app.state.settings, kb_id=kb_id)
+
+    @app.post("/api/knowledge-bases/{kb_id}/reindex", response_model=KnowledgeBaseReindexOut)
+    async def reindex_kb(kb_id: str, request: Request) -> KnowledgeBaseReindexOut:
+        return await reindex_knowledge_base(
+            request.app.state.db,
+            request.app.state.settings,
+            request.app.state.llm_client,
+            kb_id=kb_id,
+        )
 
     # --- Documents -----------------------------------------------------------
 

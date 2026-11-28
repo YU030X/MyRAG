@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from threading import get_ident
 
+from myrag import ingestion, retrieval
 from myrag.db import Database
-from myrag.ingestion import ingest_file
+from myrag.ingestion import ingest_file, reindex_document
 from myrag.retrieval import search_chunks
 from myrag.tokenizer import build_fts5_query, tokenize_for_index
 
@@ -61,7 +63,7 @@ def test_keyword_only_fallback_retrieval(make_settings) -> None:
     asyncio.run(run())
 
 
-def test_hybrid_retrieval_with_similarity_threshold(make_settings) -> None:
+def test_hybrid_retrieval_with_similarity_threshold(make_settings, monkeypatch) -> None:
     settings = make_settings(with_llm=True, with_embedding=True)
     settings.retrieval_min_score = 0.4
     settings.ensure_dirs()
@@ -75,8 +77,30 @@ def test_hybrid_retrieval_with_similarity_threshold(make_settings) -> None:
             "VALUES ('kb-1', '行政制度', '', '2026-01-01', '2026-01-01')"
         )
 
+    loop_thread = get_ident()
+
+    def off_loop(func):
+        def wrapped(*args, **kwargs):
+            assert get_ident() != loop_thread
+            return func(*args, **kwargs)
+
+        return wrapped
+
+    embed = llm.embed
+
+    async def embed_on_loop(texts):
+        assert get_ident() == loop_thread
+        return await embed(texts)
+
+    monkeypatch.setattr(db, "connect", off_loop(db.connect))
+    monkeypatch.setattr(ingestion, "parse_file_bytes", off_loop(ingestion.parse_file_bytes))
+    monkeypatch.setattr(ingestion, "chunk_document", off_loop(ingestion.chunk_document))
+    monkeypatch.setattr(retrieval, "build_fts5_query", off_loop(retrieval.build_fts5_query))
+    monkeypatch.setattr(retrieval.np, "vstack", off_loop(retrieval.np.vstack))
+    monkeypatch.setattr(llm, "embed", embed_on_loop)
+
     async def run() -> None:
-        await ingest_file(
+        meal = await ingest_file(
             db,
             settings,
             llm,
@@ -92,6 +116,7 @@ def test_hybrid_retrieval_with_similarity_threshold(make_settings) -> None:
             filename="leave.md",
             content="# 休假\n\n员工每年享有 10 天带薪年假。\n".encode(),
         )
+        await reindex_document(db, settings, llm, doc_id=meal.id)
 
         res = await search_chunks(db, settings, llm, kb_ids=["kb-1"], query="加班餐补多少")
         assert res.mode == "hybrid"

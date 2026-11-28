@@ -4,6 +4,7 @@ import io
 
 import docx
 import httpx
+import pytest
 
 
 def test_kb_and_document_lifecycle(client) -> None:
@@ -94,3 +95,46 @@ def test_web_url_import(client, monkeypatch) -> None:
     assert data["sourceType"] == "web"
     assert data["chunkCount"] == 1
     assert isinstance(httpx.Timeout(1.0), httpx.Timeout)
+
+
+@pytest.mark.parametrize("missing_source", [False, True])
+def test_reindex_knowledge_base(client, missing_source) -> None:
+    http, _ = client
+    kb_id = http.post("/api/knowledge-bases", json={"name": "个人笔记"}).json()["id"]
+    documents_url = f"/api/knowledge-bases/{kb_id}/documents"
+    first, second = [
+        http.post(documents_url, files={"file": (filename, b"Index this.", "text/plain")}).json()
+        for filename in ("first.txt", "second.txt")
+    ]
+    chunks_url = f"/api/documents/{second['id']}/chunks"
+    old_chunk = http.get(chunks_url).json()[0]["id"]
+
+    if missing_source:
+        source = http.app.state.settings.files_dir / kb_id / f"{first['id']}_first.txt"
+        source.unlink()
+
+    response = http.post(f"/api/knowledge-bases/{kb_id}/reindex")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["kbId"] == kb_id
+    assert result["total"] == 2
+    assert result["succeeded"] == (1 if missing_source else 2)
+    assert result["failed"] == (1 if missing_source else 0)
+    first_result, second_result = result["documents"]
+    assert first_result["id"] == first["id"]
+    assert second_result["id"] == second["id"]
+    assert second_result["status"] == "READY"
+    assert http.get(chunks_url).json()[0]["id"] != old_chunk
+    if missing_source:
+        assert first_result["status"] == "FAILED"
+        assert first_result["errorMessage"] == "原始文件已丢失，无法重建索引"
+    else:
+        assert first_result["status"] == "READY"
+        assert first_result["errorMessage"] is None
+    assert http.get(f"/api/documents/{first['id']}").json() == first_result
+
+
+def test_reindex_missing_knowledge_base(client) -> None:
+    http, _ = client
+    assert http.post("/api/knowledge-bases/missing/reindex").status_code == 404

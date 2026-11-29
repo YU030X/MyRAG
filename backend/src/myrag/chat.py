@@ -12,7 +12,7 @@ from myrag.db import Database, utc_now
 from myrag.ingestion import NotFoundError
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.models import CitationItem, MessageOut, TraceStep
-from myrag.retrieval import RetrievalOutput, RetrievedChunk, search_chunks
+from myrag.retrieval import RetrievalOutput, RetrievedChunk, VectorIndexCache, search_chunks
 from myrag.tokenizer import extract_tokens
 
 INSUFFICIENT_TAG = "[[INSUFFICIENT_EVIDENCE]]"
@@ -327,11 +327,18 @@ async def ask(
     conv_id: str,
     question: str,
     reranker: Reranker | None = None,
+    vector_cache: VectorIndexCache | None = None,
 ) -> MessageOut:
     kb_ids, title, history = _load_conversation_and_history(db, conv_id)
     search_query, rewrite = await _rewrite_query(llm_client, history, question)
     retrieval = await search_chunks(
-        db, settings, llm_client, kb_ids=kb_ids, query=search_query, reranker=reranker
+        db,
+        settings,
+        llm_client,
+        kb_ids=kb_ids,
+        query=search_query,
+        reranker=reranker,
+        vector_cache=vector_cache,
     )
     trace = [rewrite, *_retrieval_steps(retrieval)]
     if retrieval.candidates:
@@ -365,6 +372,7 @@ async def ask_stream(
     conv_id: str,
     question: str,
     reranker: Reranker | None = None,
+    vector_cache: VectorIndexCache | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     try:
         kb_ids, title, history = _load_conversation_and_history(db, conv_id)
@@ -376,7 +384,13 @@ async def ask_stream(
     search_query, rewrite = await _rewrite_query(llm_client, history, question)
     yield {"event": "trace_step", "data": rewrite.model_dump(by_alias=True)}
     retrieval = await search_chunks(
-        db, settings, llm_client, kb_ids=kb_ids, query=search_query, reranker=reranker
+        db,
+        settings,
+        llm_client,
+        kb_ids=kb_ids,
+        query=search_query,
+        reranker=reranker,
+        vector_cache=vector_cache,
     )
     trace = [rewrite]
     for step in _retrieval_steps(retrieval):

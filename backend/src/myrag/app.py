@@ -55,6 +55,7 @@ from myrag.models import (
     WebIngestRequest,
 )
 from myrag.parsers import ParseError
+from myrag.retrieval import VectorIndexCache
 
 
 def _default_frontend_dist() -> Path:
@@ -151,6 +152,7 @@ def create_app(
                 await client.aclose()
 
     app = FastAPI(title="MyRAG 个人知识库", version="0.1.0", lifespan=lifespan)
+    app.state.vector_cache = VectorIndexCache()
 
     @app.exception_handler(NotFoundError)
     async def handle_not_found(_req: Request, exc: NotFoundError) -> JSONResponse:
@@ -234,6 +236,17 @@ def create_app(
         database.save_settings_overrides(updates)
         new_cfg = s.apply_overrides(updates)
         request.app.state.settings = new_cfg
+        if any(
+            getattr(s, field) != getattr(new_cfg, field)
+            for field in (
+                "embedding_model",
+                "embedding_base_url",
+                "embedding_api_key",
+                "effective_embedding_base_url",
+                "effective_embedding_api_key",
+            )
+        ):
+            request.app.state.vector_cache.clear()
 
         client = request.app.state.llm_client
         if isinstance(client, OpenAICompatibleClient):
@@ -398,7 +411,12 @@ def create_app(
 
     @app.delete("/api/knowledge-bases/{kb_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def remove_kb(kb_id: str, request: Request) -> None:
-        delete_knowledge_base(request.app.state.db, request.app.state.settings, kb_id=kb_id)
+        delete_knowledge_base(
+            request.app.state.db,
+            request.app.state.settings,
+            kb_id=kb_id,
+            vector_cache=request.app.state.vector_cache,
+        )
 
     @app.post("/api/knowledge-bases/{kb_id}/reindex", response_model=KnowledgeBaseReindexOut)
     async def reindex_kb(kb_id: str, request: Request) -> KnowledgeBaseReindexOut:
@@ -407,6 +425,7 @@ def create_app(
             request.app.state.settings,
             request.app.state.llm_client,
             kb_id=kb_id,
+            vector_cache=request.app.state.vector_cache,
         )
 
     # --- Documents -----------------------------------------------------------
@@ -435,6 +454,7 @@ def create_app(
             filename=file.filename or "untitled.txt",
             content=content,
             title=title,
+            vector_cache=request.app.state.vector_cache,
         )
 
     @app.post(
@@ -452,6 +472,7 @@ def create_app(
             kb_id=kb_id,
             url=body.url,
             title=body.title,
+            vector_cache=request.app.state.vector_cache,
         )
 
     @app.get("/api/documents/{doc_id}", response_model=DocumentOut)
@@ -486,11 +507,17 @@ def create_app(
             request.app.state.settings,
             request.app.state.llm_client,
             doc_id=doc_id,
+            vector_cache=request.app.state.vector_cache,
         )
 
     @app.delete("/api/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def remove_document(doc_id: str, request: Request) -> None:
-        delete_document(request.app.state.db, request.app.state.settings, doc_id=doc_id)
+        delete_document(
+            request.app.state.db,
+            request.app.state.settings,
+            doc_id=doc_id,
+            vector_cache=request.app.state.vector_cache,
+        )
 
     # --- Search --------------------------------------------------------------
 
@@ -504,6 +531,7 @@ def create_app(
             query=body.query,
             top_k=body.top_k,
             reranker=request.app.state.reranker,
+            vector_cache=request.app.state.vector_cache,
         )
 
     # --- Conversations & QA --------------------------------------------------
@@ -609,6 +637,7 @@ def create_app(
             conv_id=conv_id,
             question=body.question.strip(),
             reranker=request.app.state.reranker,
+            vector_cache=request.app.state.vector_cache,
         )
 
     @app.post("/api/conversations/{conv_id}/messages/stream")
@@ -623,6 +652,7 @@ def create_app(
                 conv_id=conv_id,
                 question=body.question.strip(),
                 reranker=request.app.state.reranker,
+                vector_cache=request.app.state.vector_cache,
             ):
                 yield _format_sse(item["event"], item["data"])
 

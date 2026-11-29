@@ -5,6 +5,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from sqlite3 import Row
+from threading import Lock
 from time import perf_counter
 from typing import Any, Literal
 
@@ -21,6 +22,70 @@ SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
 FROM chunks AS c
 JOIN documents AS d ON d.id = c.doc_id
 """
+_VECTOR_LIMIT = 20
+_EMBEDDING_SOURCE = """
+FROM chunks AS c
+JOIN documents AS d ON d.id = c.doc_id
+WHERE c.kb_id IN ({kb_params})
+  AND d.status = 'READY'
+  AND c.embedding IS NOT NULL
+"""
+
+
+@dataclass(frozen=True)
+class _VectorSnapshot:
+    embedding_model: str
+    embedding_dim: int
+    chunk_ids: tuple[str, ...]
+    matrix: np.ndarray
+
+
+class VectorIndexCache:
+    """按知识库保存只读的归一化向量快照。"""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._snapshots: dict[str, _VectorSnapshot] = {}
+
+    def invalidate(self, kb_id: str) -> None:
+        with self._lock:
+            self._snapshots.pop(kb_id, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._snapshots.clear()
+
+    def _snapshot(self, db: Database, kb_id: str, model: str, dim: int) -> _VectorSnapshot:
+        # 加载与失效共用一把锁，避免失效后重新写入旧快照。
+        with self._lock:
+            snapshot = self._snapshots.get(kb_id)
+            if snapshot is None or (snapshot.embedding_model, snapshot.embedding_dim) != (
+                model,
+                dim,
+            ):
+                snapshot = _load_embeddings(db, kb_id, model, dim)
+                self._snapshots[kb_id] = snapshot
+            return snapshot
+
+    def score(
+        self,
+        db: Database,
+        kb_ids: list[str],
+        embedding_model: str,
+        query_vector: list[float],
+        min_score: float,
+    ) -> tuple[Literal["hybrid", "keyword"], list[tuple[str, float]]]:
+        query = np.asarray(query_vector, dtype=np.float32)
+        query = query / (np.linalg.norm(query) or 1.0)
+        mode: Literal["hybrid", "keyword"] = "keyword"
+        matches: list[tuple[str, float]] = []
+        for kb_id in kb_ids:
+            snapshot = self._snapshot(db, kb_id, embedding_model, query.size)
+            if snapshot.chunk_ids:
+                mode = "hybrid"
+                matches.extend(_score_embeddings(snapshot, query, min_score))
+        matches.sort(key=lambda match: -match[1])
+        return mode, matches[:_VECTOR_LIMIT]
 
 
 @dataclass(frozen=True)
@@ -72,6 +137,7 @@ async def search_chunks(
     expand_adjacent: bool = True,
     map_to_parent: bool = True,
     reranker: Reranker | None = None,
+    vector_cache: VectorIndexCache | None = None,
 ) -> RetrievalOutput:
     """召回并重排索引切片，默认聚合为父块后补充相邻上下文。"""
 
@@ -85,21 +151,27 @@ async def search_chunks(
     # 1. FTS5 关键词召回
     kw_rows = await asyncio.to_thread(_keyword_matches, db, unique_kbs, query)
 
-    # 2. 向量召回（若配置了 Embedding 且库中存在匹配向量）
+    # 2. 向量召回。未传缓存时保留无向量则跳过 Embedding 调用的行为。
     vec_rows: list[tuple[str, float]] = []
     mode: Literal["hybrid", "keyword"] = "keyword"
-    if settings.embedding_configured:
-        emb_rows = await asyncio.to_thread(_load_embeddings, db, unique_kbs)
-        if emb_rows:
-            try:
-                q_vecs = await llm_client.embed([query])
-            except (LLMNotConfiguredError, LLMRequestError) as exc:
-                embedding_degraded = f"向量调用失败，已回退关键词检索（{type(exc).__name__}）"
-            else:
-                if q_vecs:
-                    mode, vec_rows = await asyncio.to_thread(
-                        _score_embeddings, settings, emb_rows, q_vecs[0]
-                    )
+    if settings.embedding_configured and (
+        vector_cache is not None or await asyncio.to_thread(_has_embeddings, db, unique_kbs)
+    ):
+        try:
+            q_vecs = await llm_client.embed([query])
+        except (LLMNotConfiguredError, LLMRequestError) as exc:
+            embedding_degraded = f"向量调用失败，已回退关键词检索（{type(exc).__name__}）"
+        else:
+            if q_vecs:
+                index = vector_cache if vector_cache is not None else VectorIndexCache()
+                mode, vec_rows = await asyncio.to_thread(
+                    index.score,
+                    db,
+                    unique_kbs,
+                    settings.embedding_model,
+                    q_vecs[0],
+                    settings.retrieval_min_score,
+                )
 
     candidates = await asyncio.to_thread(_collect_candidates, db, kw_rows, vec_rows)
     recalled = candidates
@@ -185,47 +257,54 @@ def _keyword_matches(db: Database, kb_ids: list[str], query: str) -> list[tuple[
     return [(r["chunk_id"], float(r["kw_score"])) for r in rows]
 
 
-def _load_embeddings(db: Database, kb_ids: list[str]) -> list[Row]:
-    ph = _placeholders(len(kb_ids))
+def _has_embeddings(db: Database, kb_ids: list[str]) -> bool:
+    source = _EMBEDDING_SOURCE.format(kb_params=_placeholders(len(kb_ids)))
     with db.connect() as conn:
-        return conn.execute(
-            f"""
-            SELECT c.id, c.embedding, c.embedding_dim, c.embedding_model
-            FROM chunks AS c
-            JOIN documents AS d ON d.id = c.doc_id
-            WHERE c.kb_id IN ({ph})
-              AND d.status = 'READY'
-              AND c.embedding IS NOT NULL
-            """,
-            kb_ids,
+        return bool(conn.execute(f"SELECT EXISTS (SELECT 1 {source})", kb_ids).fetchone()[0])
+
+
+def _load_embeddings(db: Database, kb_id: str, model: str, dim: int) -> _VectorSnapshot:
+    source = _EMBEDDING_SOURCE.format(kb_params="?")
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT c.id, c.embedding {source} "
+            "AND c.embedding_dim = ? AND COALESCE(NULLIF(c.embedding_model, ''), ?) = ?",
+            (kb_id, dim, model, model),
         ).fetchall()
+
+    # 保持同分顺序稳定，同时避免让 SQLite 排序完整 BLOB。
+    rows.sort(key=lambda row: row["id"])
+    if rows:
+        matrix = np.vstack([np.frombuffer(row["embedding"], dtype=np.float32) for row in rows])
+        norms = np.sqrt(np.einsum("ij,ij->i", matrix, matrix))
+        norms[norms == 0] = 1.0
+        matrix /= norms[:, None]
+    else:
+        matrix = np.empty((0, dim), dtype=np.float32)
+    matrix.setflags(write=False)
+    return _VectorSnapshot(model, dim, tuple(row["id"] for row in rows), matrix)
 
 
 def _score_embeddings(
-    settings: Settings, emb_rows: list[Row], query_vector: list[float]
-) -> tuple[Literal["hybrid", "keyword"], list[tuple[str, float]]]:
-    q_arr = np.asarray(query_vector, dtype=np.float32)
-    q_dim = q_arr.shape[0]
-    matched_ids: list[str] = []
-    matched_vecs: list[np.ndarray] = []
-    for r in emb_rows:
-        if r["embedding_dim"] != q_dim:
-            continue
-        if r["embedding_model"] and r["embedding_model"] != settings.embedding_model:
-            continue
-        matched_ids.append(r["id"])
-        matched_vecs.append(np.frombuffer(r["embedding"], dtype=np.float32))
-
-    if not matched_vecs:
-        return "keyword", []
-
-    scores = np.vstack(matched_vecs) @ q_arr
+    snapshot: _VectorSnapshot, query: np.ndarray, min_score: float
+) -> list[tuple[str, float]]:
+    # 逐行点积，避免矩阵向量乘法启动 BLAS 线程的开销。
+    scores = np.einsum("ij,j->i", snapshot.matrix, query)
+    if scores.size > _VECTOR_LIMIT:
+        indices = np.argpartition(scores, -_VECTOR_LIMIT)[-_VECTOR_LIMIT:]
+        cutoff = scores[indices].min()
+        higher = indices[scores[indices] > cutoff]
+        tied = np.flatnonzero(scores == cutoff)[: _VECTOR_LIMIT - higher.size]
+        indices = np.concatenate((higher, tied))
+    else:
+        indices = np.arange(scores.size)
+    ranked = indices[np.lexsort((indices, -scores[indices]))]
     matches: list[tuple[str, float]] = []
-    for idx in np.argsort(-scores)[:20]:
+    for idx in ranked:
         score = float(scores[idx])
-        if score >= settings.retrieval_min_score:
-            matches.append((matched_ids[int(idx)], score))
-    return "hybrid", matches
+        if score >= min_score:
+            matches.append((snapshot.chunk_ids[idx], score))
+    return matches
 
 
 def _collect_candidates(

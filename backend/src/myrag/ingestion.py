@@ -17,6 +17,7 @@ from myrag.db import Database, utc_now
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
 from myrag.models import DocumentOut, KnowledgeBaseReindexOut
 from myrag.parsers import ParseError, parse_file_bytes, parse_html
+from myrag.retrieval import VectorIndexCache
 from myrag.tokenizer import tokenize_for_index
 
 
@@ -182,6 +183,7 @@ def _insert_document(
     parents: list[ChunkData],
     children: list[ChunkData],
     embedding_result: _EmbeddingResult,
+    vector_cache: VectorIndexCache | None,
 ) -> DocumentOut:
     content_hash = hashlib.sha256(content).hexdigest()
     _, _, _, embed_error = embedding_result
@@ -222,7 +224,9 @@ def _insert_document(
         conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         assert row is not None
-        return row_to_document(row)
+    if vector_cache is not None:
+        vector_cache.invalidate(kb_id)
+    return row_to_document(row)
 
 
 async def _ingest_document(
@@ -235,6 +239,7 @@ async def _ingest_document(
     title: str | None,
     filename: str = "",
     source_url: str | None = None,
+    vector_cache: VectorIndexCache | None = None,
 ) -> DocumentOut:
     doc_id = str(uuid.uuid4())
     source_type, doc_title, rel_path, parents = await asyncio.to_thread(
@@ -262,6 +267,7 @@ async def _ingest_document(
         parents=parents,
         children=children,
         embedding_result=embedding_result,
+        vector_cache=vector_cache,
     )
 
 
@@ -274,13 +280,21 @@ async def ingest_file(
     filename: str,
     content: bytes,
     title: str | None = None,
+    vector_cache: VectorIndexCache | None = None,
 ) -> DocumentOut:
     if not content:
         raise ParseError("上传的文件为空")
 
     await asyncio.to_thread(_check_knowledge_base, db, kb_id)
     return await _ingest_document(
-        db, settings, llm_client, kb_id=kb_id, content=content, title=title, filename=filename
+        db,
+        settings,
+        llm_client,
+        kb_id=kb_id,
+        content=content,
+        title=title,
+        filename=filename,
+        vector_cache=vector_cache,
     )
 
 
@@ -309,11 +323,19 @@ async def ingest_url(
     kb_id: str,
     url: str,
     title: str | None = None,
+    vector_cache: VectorIndexCache | None = None,
 ) -> DocumentOut:
     await asyncio.to_thread(_check_knowledge_base, db, kb_id)
     content, final_url = await fetch_url_bytes(url.strip())
     return await _ingest_document(
-        db, settings, llm_client, kb_id=kb_id, content=content, title=title, source_url=final_url
+        db,
+        settings,
+        llm_client,
+        kb_id=kb_id,
+        content=content,
+        title=title,
+        source_url=final_url,
+        vector_cache=vector_cache,
     )
 
 
@@ -356,6 +378,7 @@ def _replace_document_chunks(
     parents: list[ChunkData],
     children: list[ChunkData],
     embedding_result: _EmbeddingResult,
+    vector_cache: VectorIndexCache | None,
 ) -> DocumentOut:
     _, _, _, embed_error = embedding_result
     now = utc_now()
@@ -383,7 +406,9 @@ def _replace_document_chunks(
         conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
         updated = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         assert updated is not None
-        return row_to_document(updated)
+    if vector_cache is not None:
+        vector_cache.invalidate(kb_id)
+    return row_to_document(updated)
 
 
 async def reindex_document(
@@ -392,6 +417,7 @@ async def reindex_document(
     llm_client: LLMClient,
     *,
     doc_id: str,
+    vector_cache: VectorIndexCache | None = None,
 ) -> DocumentOut:
     row, parents = await asyncio.to_thread(_load_reindex_source, db, settings, doc_id)
     if parents is None:
@@ -401,7 +427,14 @@ async def reindex_document(
     children = await asyncio.to_thread(build_child_chunks, parents)
     embedding_result = await _compute_embeddings(children, settings, llm_client)
     return await asyncio.to_thread(
-        _replace_document_chunks, db, doc_id, row["kb_id"], parents, children, embedding_result
+        _replace_document_chunks,
+        db,
+        doc_id,
+        row["kb_id"],
+        parents,
+        children,
+        embedding_result,
+        vector_cache,
     )
 
 
@@ -415,7 +448,9 @@ def _list_document_ids(db: Database, kb_id: str) -> list[str]:
     return [row["id"] for row in rows]
 
 
-def _mark_document_failed(db: Database, doc_id: str, error_message: str) -> DocumentOut:
+def _mark_document_failed(
+    db: Database, doc_id: str, error_message: str, vector_cache: VectorIndexCache | None
+) -> DocumentOut:
     with db.connect() as conn:
         conn.execute(
             "UPDATE documents SET status = 'FAILED', error_message = ?, updated_at = ? "
@@ -423,7 +458,9 @@ def _mark_document_failed(db: Database, doc_id: str, error_message: str) -> Docu
             (error_message, utc_now(), doc_id),
         )
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-        return row_to_document(row)
+    if vector_cache is not None:
+        vector_cache.invalidate(row["kb_id"])
+    return row_to_document(row)
 
 
 async def reindex_knowledge_base(
@@ -432,14 +469,19 @@ async def reindex_knowledge_base(
     llm_client: LLMClient,
     *,
     kb_id: str,
+    vector_cache: VectorIndexCache | None = None,
 ) -> KnowledgeBaseReindexOut:
     doc_ids = await asyncio.to_thread(_list_document_ids, db, kb_id)
     documents: list[DocumentOut] = []
     for doc_id in doc_ids:
         try:
-            document = await reindex_document(db, settings, llm_client, doc_id=doc_id)
+            document = await reindex_document(
+                db, settings, llm_client, doc_id=doc_id, vector_cache=vector_cache
+            )
         except ParseError as exc:
-            document = await asyncio.to_thread(_mark_document_failed, db, doc_id, str(exc))
+            document = await asyncio.to_thread(
+                _mark_document_failed, db, doc_id, str(exc), vector_cache
+            )
         documents.append(document)
 
     succeeded = sum(document.status == "READY" for document in documents)
@@ -452,7 +494,9 @@ async def reindex_knowledge_base(
     )
 
 
-def delete_document(db: Database, settings: Settings, *, doc_id: str) -> None:
+def delete_document(
+    db: Database, settings: Settings, *, doc_id: str, vector_cache: VectorIndexCache | None = None
+) -> None:
     with db.connect() as conn:
         row = conn.execute(
             "SELECT id, kb_id, file_path FROM documents WHERE id = ?", (doc_id,)
@@ -466,13 +510,17 @@ def delete_document(db: Database, settings: Settings, *, doc_id: str) -> None:
             "UPDATE knowledge_bases SET updated_at = ? WHERE id = ?",
             (utc_now(), row["kb_id"]),
         )
+    if vector_cache is not None:
+        vector_cache.invalidate(row["kb_id"])
     if rel_path:
         target = settings.files_dir / rel_path
         if target.exists():
             target.unlink(missing_ok=True)
 
 
-def delete_knowledge_base(db: Database, settings: Settings, *, kb_id: str) -> None:
+def delete_knowledge_base(
+    db: Database, settings: Settings, *, kb_id: str, vector_cache: VectorIndexCache | None = None
+) -> None:
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_knowledge_base(conn, kb_id)
@@ -494,6 +542,8 @@ def delete_knowledge_base(db: Database, settings: Settings, *, kb_id: str) -> No
             else:
                 conn.execute("DELETE FROM conversations WHERE id = ?", (conversation["id"],))
 
+    if vector_cache is not None:
+        vector_cache.invalidate(kb_id)
     kb_dir = settings.files_dir / kb_id
     if kb_dir.exists():
         for item in kb_dir.iterdir():

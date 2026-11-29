@@ -15,7 +15,7 @@ from myrag.models import (
     SearchCandidateOut,
     SearchResponse,
 )
-from myrag.retrieval import search_chunks
+from myrag.retrieval import VectorIndexCache, search_chunks
 
 _KNOWLEDGE_BASE_STATS = """
 SELECT kb.*,
@@ -164,6 +164,7 @@ async def search_knowledge_base(
     expand_adjacent: bool = False,
     map_to_parent: bool = True,
     reranker: Reranker | None = None,
+    vector_cache: VectorIndexCache | None = None,
 ) -> SearchResponse:
     result = await search_chunks(
         db,
@@ -175,6 +176,7 @@ async def search_knowledge_base(
         expand_adjacent=expand_adjacent,
         map_to_parent=map_to_parent,
         reranker=reranker,
+        vector_cache=vector_cache,
     )
     return SearchResponse(
         mode=result.mode,

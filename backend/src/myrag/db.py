@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_documents_kb_id ON documents(kb_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_documents_kb_hash ON documents(kb_id, content_hash);
 CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id, chunk_index);
 CREATE INDEX IF NOT EXISTS idx_chunks_kb_id ON chunks(kb_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages(conversation_id, created_at);
@@ -101,6 +102,9 @@ class Database:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_documents_kb_hash ON documents(kb_id, content_hash)"
+            )
             columns = conn.execute("PRAGMA table_info(messages)").fetchall()
             if not any(column["name"] == "trace_json" for column in columns):
                 conn.execute(
@@ -143,13 +147,15 @@ class Database:
             rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
         return {str(r["key"]): str(r["value"]) for r in rows}
 
-    def save_settings_overrides(self, updates: dict[str, str]) -> None:
+    def save_settings_overrides(
+        self, updates: dict[str, str], *, conn: sqlite3.Connection | None = None
+    ) -> None:
         if not updates:
             return
         now = utc_now()
-        with self.connect() as conn:
+        with (self.connect() if conn is None else nullcontext(conn)) as connection:
             for key, value in updates.items():
-                conn.execute(
+                connection.execute(
                     """
                     INSERT INTO app_settings (key, value, updated_at)
                     VALUES (?, ?, ?)

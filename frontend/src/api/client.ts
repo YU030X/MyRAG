@@ -10,6 +10,7 @@ import type {
   ModelTestResponse,
   SearchResponse,
   SystemStatus,
+  TaskOut,
   TraceStep,
 } from "./types";
 
@@ -70,6 +71,14 @@ export const api = {
       body: form,
     });
   },
+  uploadDocumentsBatch: (kbId: string, files: File[]) => {
+    const form = new FormData();
+    for (const file of files) form.append("files", file);
+    return request<TaskOut>(`/api/knowledge-bases/${kbId}/documents/batch`, {
+      method: "POST",
+      body: form,
+    });
+  },
   importWeb: (kbId: string, url: string, title?: string) =>
     request<DocumentItem>(
       `/api/knowledge-bases/${kbId}/documents/web`,
@@ -81,6 +90,10 @@ export const api = {
     request<DocumentItem>(`/api/documents/${docId}/reindex`, { method: "POST" }),
   deleteDocument: (docId: string) =>
     request<void>(`/api/documents/${docId}`, { method: "DELETE" }),
+
+  startReindexTask: (payload: { kbId?: string; staleOnly?: boolean }) =>
+    request<TaskOut>("/api/tasks/reindex", jsonInit("POST", payload)),
+  getTask: (taskId: string) => request<TaskOut>(`/api/tasks/${taskId}`),
 
   // Search
   search: (kbIds: string[], query: string, topK?: number) =>
@@ -105,6 +118,19 @@ export const api = {
       jsonInit("POST", { question }),
     ),
 };
+
+export async function pollTask(
+  task: TaskOut,
+  onUpdate: (task: TaskOut) => void,
+): Promise<TaskOut> {
+  onUpdate(task);
+  while (task.status === "PENDING" || task.status === "RUNNING") {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 500));
+    task = await api.getTask(task.id);
+    onUpdate(task);
+  }
+  return task;
+}
 
 export interface StreamCallbacks {
   onStage?: (stage: "retrieving" | "generating") => void;

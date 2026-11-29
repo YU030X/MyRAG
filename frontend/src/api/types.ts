@@ -6,6 +6,7 @@ export interface SystemStatus {
   rerankConfigured: boolean;
   rerankModel: string;
   dataDir: string;
+  staleDocumentCount: number;
 }
 
 export interface ModelSettings {
@@ -75,9 +76,31 @@ export interface DocumentItem {
   title: string;
   sourceType: string;
   sourceUrl: string | null;
-  status: string;
+  status: "INDEXING" | "READY" | "STALE" | "FAILED";
   errorMessage: string | null;
   chunkCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskItem {
+  title: string;
+  status: "PENDING" | "RUNNING" | "READY" | "SKIPPED" | "FAILED";
+  docId: string | null;
+  errorMessage: string | null;
+}
+
+export interface TaskOut {
+  id: string;
+  kind: "batch_upload" | "reindex_kb" | "reindex_stale";
+  kbId: string | null;
+  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+  total: number;
+  completed: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  items: TaskItem[];
   createdAt: string;
   updatedAt: string;
 }

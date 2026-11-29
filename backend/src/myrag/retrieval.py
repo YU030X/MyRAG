@@ -248,7 +248,7 @@ def _keyword_matches(db: Database, kb_ids: list[str], query: str) -> list[tuple[
             JOIN documents AS d ON d.id = c.doc_id
             WHERE chunks_fts MATCH ?
               AND chunks_fts.kb_id IN ({ph})
-              AND d.status = 'READY'
+              AND d.status IN ('READY', 'STALE')
             ORDER BY bm25(chunks_fts) ASC, c.id ASC
             LIMIT 20
             """,

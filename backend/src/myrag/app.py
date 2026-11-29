@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -16,13 +17,16 @@ from myrag.chat import ask, ask_stream
 from myrag.config import Settings, get_settings, mask_secret
 from myrag.db import Database, utc_now
 from myrag.ingestion import (
+    DuplicateDocumentError,
     NotFoundError,
     delete_document,
     delete_knowledge_base,
     ingest_file,
     ingest_url,
+    mark_stale_documents,
     reindex_document,
     reindex_knowledge_base,
+    require_knowledge_base,
 )
 from myrag.llm import (
     LLMClient,
@@ -49,13 +53,16 @@ from myrag.models import (
     ModelSettingsUpdate,
     ModelTestRequest,
     ModelTestResponse,
+    ReindexTaskRequest,
     SearchRequest,
     SearchResponse,
     StatusResponse,
+    TaskOut,
     WebIngestRequest,
 )
 from myrag.parsers import ParseError
 from myrag.retrieval import VectorIndexCache
+from myrag.tasks import TaskManager
 
 
 def _default_frontend_dist() -> Path:
@@ -118,6 +125,12 @@ def create_app(
     db = Database(cfg.db_path)
 
     @asynccontextmanager
+    async def indexing() -> AsyncIterator[tuple[Settings, LLMClient]]:
+        # 设置变更与索引写入串行，避免生成中的旧向量在标旧之后写回。
+        async with app.state.index_lock:
+            yield app.state.settings, app.state.llm_client
+
+    @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg.ensure_dirs()
         db.init_schema()
@@ -143,9 +156,14 @@ def create_app(
         app.state.owns_llm_client = owned_client
         app.state.reranker = active_reranker
         app.state.owns_reranker = owns_reranker
+        app.state.index_lock = asyncio.Lock()
+        tasks = TaskManager(db, app.state.vector_cache, indexing)
+        app.state.tasks = tasks
+        tasks.start()
         try:
             yield
         finally:
+            await tasks.stop()
             if owns_reranker:
                 await active_reranker.aclose()
             if owned_client:
@@ -157,6 +175,10 @@ def create_app(
     @app.exception_handler(NotFoundError)
     async def handle_not_found(_req: Request, exc: NotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.exception_handler(DuplicateDocumentError)
+    async def handle_duplicate(_req: Request, exc: DuplicateDocumentError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(ParseError)
     async def handle_parse_error(_req: Request, exc: ParseError) -> JSONResponse:
@@ -173,6 +195,10 @@ def create_app(
     @app.get("/api/status", response_model=StatusResponse)
     async def get_status(request: Request) -> StatusResponse:
         s: Settings = request.app.state.settings
+        with db.connect() as conn:
+            stale_count = conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE status = 'STALE'"
+            ).fetchone()[0]
         return StatusResponse(
             llm_configured=s.llm_configured,
             llm_model=s.llm_model,
@@ -181,6 +207,7 @@ def create_app(
             rerank_configured=s.rerank_configured,
             rerank_model=s.rerank_model,
             data_dir=str(s.data_dir),
+            stale_document_count=stale_count,
         )
 
     @app.get("/api/settings", response_model=ModelSettingsOut)
@@ -191,6 +218,10 @@ def create_app(
     async def update_model_settings(
         body: ModelSettingsUpdate, request: Request
     ) -> ModelSettingsOut:
+        async with request.app.state.index_lock:
+            return apply_model_settings(body, request)
+
+    def apply_model_settings(body: ModelSettingsUpdate, request: Request) -> ModelSettingsOut:
         s: Settings = request.app.state.settings
         database: Database = request.app.state.db
         updates: dict[str, str] = {}
@@ -233,8 +264,11 @@ def create_app(
         if body.retrieval_min_score is not None:
             updates["retrieval_min_score"] = str(body.retrieval_min_score)
 
-        database.save_settings_overrides(updates)
         new_cfg = s.apply_overrides(updates)
+        with database.connect() as conn:
+            database.save_settings_overrides(updates, conn=conn)
+            if s.embedding_model != new_cfg.embedding_model:
+                mark_stale_documents(conn, new_cfg.embedding_model)
         request.app.state.settings = new_cfg
         if any(
             getattr(s, field) != getattr(new_cfg, field)
@@ -411,22 +445,17 @@ def create_app(
 
     @app.delete("/api/knowledge-bases/{kb_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def remove_kb(kb_id: str, request: Request) -> None:
-        delete_knowledge_base(
-            request.app.state.db,
-            request.app.state.settings,
-            kb_id=kb_id,
-            vector_cache=request.app.state.vector_cache,
-        )
+        async with indexing() as (settings, _):
+            delete_knowledge_base(
+                db, settings, kb_id=kb_id, vector_cache=request.app.state.vector_cache
+            )
 
     @app.post("/api/knowledge-bases/{kb_id}/reindex", response_model=KnowledgeBaseReindexOut)
     async def reindex_kb(kb_id: str, request: Request) -> KnowledgeBaseReindexOut:
-        return await reindex_knowledge_base(
-            request.app.state.db,
-            request.app.state.settings,
-            request.app.state.llm_client,
-            kb_id=kb_id,
-            vector_cache=request.app.state.vector_cache,
-        )
+        async with indexing() as (settings, client):
+            return await reindex_knowledge_base(
+                db, settings, client, kb_id=kb_id, vector_cache=request.app.state.vector_cache
+            )
 
     # --- Documents -----------------------------------------------------------
 
@@ -446,16 +475,31 @@ def create_app(
         title: str | None = Form(default=None),
     ) -> DocumentOut:
         content = await file.read()
-        return await ingest_file(
-            request.app.state.db,
-            request.app.state.settings,
-            request.app.state.llm_client,
-            kb_id=kb_id,
-            filename=file.filename or "untitled.txt",
-            content=content,
-            title=title,
-            vector_cache=request.app.state.vector_cache,
-        )
+        async with indexing() as (settings, client):
+            return await ingest_file(
+                db,
+                settings,
+                client,
+                kb_id=kb_id,
+                filename=file.filename or "untitled.txt",
+                content=content,
+                title=title,
+                vector_cache=request.app.state.vector_cache,
+            )
+
+    @app.post(
+        "/api/knowledge-bases/{kb_id}/documents/batch",
+        response_model=TaskOut,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def upload_documents_batch(
+        kb_id: str, request: Request, files: list[UploadFile] = File(...)
+    ) -> TaskOut:
+        with db.connect() as conn:
+            require_knowledge_base(conn, kb_id)
+        # 请求结束后 UploadFile 会被关闭，队列持有文件内容。
+        uploads = [(file.filename or "untitled.txt", await file.read()) for file in files]
+        return request.app.state.tasks.enqueue_upload(kb_id, uploads)
 
     @app.post(
         "/api/knowledge-bases/{kb_id}/documents/web",
@@ -465,15 +509,16 @@ def create_app(
     async def import_web_document(
         kb_id: str, body: WebIngestRequest, request: Request
     ) -> DocumentOut:
-        return await ingest_url(
-            request.app.state.db,
-            request.app.state.settings,
-            request.app.state.llm_client,
-            kb_id=kb_id,
-            url=body.url,
-            title=body.title,
-            vector_cache=request.app.state.vector_cache,
-        )
+        async with indexing() as (settings, client):
+            return await ingest_url(
+                db,
+                settings,
+                client,
+                kb_id=kb_id,
+                url=body.url,
+                title=body.title,
+                vector_cache=request.app.state.vector_cache,
+            )
 
     @app.get("/api/documents/{doc_id}", response_model=DocumentOut)
     async def get_document(doc_id: str, request: Request) -> DocumentOut:
@@ -502,22 +547,33 @@ def create_app(
 
     @app.post("/api/documents/{doc_id}/reindex", response_model=DocumentOut)
     async def reindex_doc(doc_id: str, request: Request) -> DocumentOut:
-        return await reindex_document(
-            request.app.state.db,
-            request.app.state.settings,
-            request.app.state.llm_client,
-            doc_id=doc_id,
-            vector_cache=request.app.state.vector_cache,
-        )
+        async with indexing() as (settings, client):
+            return await reindex_document(
+                db, settings, client, doc_id=doc_id, vector_cache=request.app.state.vector_cache
+            )
 
     @app.delete("/api/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def remove_document(doc_id: str, request: Request) -> None:
-        delete_document(
-            request.app.state.db,
-            request.app.state.settings,
-            doc_id=doc_id,
-            vector_cache=request.app.state.vector_cache,
-        )
+        async with indexing() as (settings, _):
+            delete_document(
+                db, settings, doc_id=doc_id, vector_cache=request.app.state.vector_cache
+            )
+
+    # --- Tasks ---------------------------------------------------------------
+
+    @app.get("/api/tasks", response_model=list[TaskOut])
+    async def list_tasks(request: Request) -> list[TaskOut]:
+        return request.app.state.tasks.list()
+
+    @app.get("/api/tasks/{task_id}", response_model=TaskOut)
+    async def get_task(task_id: str, request: Request) -> TaskOut:
+        return request.app.state.tasks.get(task_id)
+
+    @app.post("/api/tasks/reindex", response_model=TaskOut, status_code=status.HTTP_202_ACCEPTED)
+    async def start_reindex_task(body: ReindexTaskRequest, request: Request) -> TaskOut:
+        if not body.stale_only and body.kb_id is None:
+            raise NotFoundError("知识库不存在")
+        return request.app.state.tasks.enqueue_reindex(body.kb_id, stale_only=body.stale_only)
 
     # --- Search --------------------------------------------------------------
 

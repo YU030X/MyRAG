@@ -34,7 +34,7 @@ def create_kb(http, name):
 def upload(http, kb_id, title):
     response = http.post(
         f"/api/knowledge-bases/{kb_id}/documents",
-        files={"file": (f"{title}.txt", f"{QUERY}每晚 50 元。".encode(), "text/plain")},
+        files={"file": (f"{title}.txt", f"{QUERY}每晚 50 元。{title}。".encode(), "text/plain")},
     )
     assert response.status_code == 201
     return response.json()["id"]

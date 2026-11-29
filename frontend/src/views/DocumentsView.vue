@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
-import { onMounted, ref, watch } from "vue";
+import { ref, watch } from "vue";
 import {
   DownloadIcon,
   EyeIcon,
@@ -38,8 +38,15 @@ import { useKbStore } from "@/stores/kb";
 
 const kbStore = useKbStore();
 const docStore = useDocumentsStore();
-const { documents, uploading, error: docError, searchQuery, previewDoc, previewChunks } =
+const { documents, uploading, task, taskRunning, error: docError, searchQuery, previewDoc, previewChunks } =
   storeToRefs(docStore);
+
+const statusLabels: Record<DocumentItem["status"], string> = {
+  READY: "已就绪",
+  INDEXING: "索引中",
+  STALE: "待重建",
+  FAILED: "失败",
+};
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dragging = ref(false);
@@ -51,36 +58,24 @@ const webTitle = ref("");
 const webError = ref("");
 
 async function refreshCurrentKb(): Promise<void> {
-  if (kbStore.activeKbId) {
-    await docStore.loadDocuments(kbStore.activeKbId);
-  }
+  await docStore.loadDocuments(kbStore.activeKbId);
 }
 
-onMounted(() => {
-  void refreshCurrentKb();
-});
-
-watch(
-  () => kbStore.activeKbId,
-  () => {
-    void refreshCurrentKb();
-  },
-);
+watch(() => kbStore.activeKbId, refreshCurrentKb, { immediate: true });
 
 function triggerPicker(): void {
   fileInputRef.value?.click();
 }
 
 async function handleFiles(files: FileList | null): Promise<void> {
-  if (!files || files.length === 0 || !kbStore.activeKbId) return;
+  if (!files?.length || !kbStore.activeKbId || taskRunning.value) return;
   actionNotice.value = "";
-  for (const file of Array.from(files)) {
-    const doc = await docStore.uploadFile(kbStore.activeKbId, file);
-    actionNotice.value =
-      doc.status === "READY"
-        ? `已索引「${doc.title}」（${doc.chunkCount} 个切片）`
-        : `「${doc.title}」入库异常：${doc.errorMessage ?? "未知错误"}`;
-  }
+  await docStore.uploadFiles(kbStore.activeKbId, Array.from(files));
+}
+
+async function handleReindexKb(): Promise<void> {
+  actionNotice.value = "";
+  await docStore.reindexKb(kbStore.activeKbId);
 }
 
 function onFileChange(event: Event): void {
@@ -160,12 +155,18 @@ function onPreviewOpenChange(open: boolean): void {
         </Button>
 
         <Button
+          variant="outline"
           type="button"
-          :disabled="!kbStore.activeKbId || uploading"
-          @click="triggerPicker"
+          :disabled="!kbStore.activeKbId || taskRunning"
+          @click="handleReindexKb"
         >
+          <RefreshCwIcon class="size-4" />
+          重建当前库
+        </Button>
+
+        <Button type="button" :disabled="!kbStore.activeKbId || taskRunning" @click="triggerPicker">
           <UploadIcon class="size-4" />
-          {{ uploading ? "处理中..." : "上传文件" }}
+          上传文件
         </Button>
         <input
           ref="fileInputRef"
@@ -197,6 +198,41 @@ function onPreviewOpenChange(open: boolean): void {
     <Alert v-else-if="actionNotice">
       <AlertDescription>{{ actionNotice }}</AlertDescription>
     </Alert>
+
+    <section v-if="task || taskRunning" class="space-y-2 rounded-lg border bg-card p-3 text-sm">
+      <p role="status" class="font-medium">
+        <template v-if="!task">正在提交任务…</template>
+        <template v-else-if="task.status === 'COMPLETED'">
+          {{ task.kind === "batch_upload" ? "批量入库完成" : "重建完成" }} ·
+          成功 {{ task.succeeded }}，跳过 {{ task.skipped }}，失败 {{ task.failed }}
+        </template>
+        <template v-else-if="task.status === 'FAILED'">任务失败</template>
+        <template v-else>
+          {{ task.kind === "batch_upload" ? "批量入库中" : "重建中" }}
+          {{ task.completed }}/{{ task.total }}
+        </template>
+      </p>
+      <template v-if="task">
+        <progress
+          v-if="task.total > 0"
+          class="block h-2 w-full accent-primary"
+          :value="task.completed"
+          :max="task.total"
+          aria-label="文档任务进度"
+        />
+        <ul class="max-h-40 space-y-1 overflow-y-auto">
+          <li
+            v-for="(item, index) in task.items"
+            v-show="item.status === 'SKIPPED' || item.status === 'FAILED'"
+            :key="index"
+            class="break-all"
+            :class="item.status === 'FAILED' ? 'text-red-600' : 'text-muted-foreground'"
+          >
+            {{ item.title }} · {{ item.status === "SKIPPED" ? "已跳过" : "失败" }} · {{ item.errorMessage }}
+          </li>
+        </ul>
+      </template>
+    </section>
 
     <div class="flex items-center gap-2">
       <div class="relative max-w-sm flex-1">
@@ -240,8 +276,11 @@ function onPreviewOpenChange(open: boolean): void {
               <Badge variant="outline">{{ doc.sourceType.toUpperCase() }}</Badge>
             </TableCell>
             <TableCell>
-              <Badge :variant="doc.status === 'READY' ? 'secondary' : 'destructive'">
-                {{ doc.status === "READY" ? "已就绪" : "失败" }}
+              <Badge
+                :variant="doc.status === 'FAILED' ? 'destructive' : doc.status === 'READY' ? 'secondary' : 'outline'"
+                :class="doc.status === 'STALE' ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100' : undefined"
+              >
+                {{ statusLabels[doc.status] }}
               </Badge>
             </TableCell>
             <TableCell class="text-right tabular-nums">{{ doc.chunkCount }}</TableCell>

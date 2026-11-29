@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { storeToRefs } from "pinia";
 import { onMounted, ref, type Component } from "vue";
 import {
   FileTextIcon,
@@ -10,9 +11,12 @@ import {
   SettingsIcon,
 } from "@lucide/vue";
 
+import { api, pollTask } from "@/api/client";
+import type { TaskOut } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { useDocumentsStore } from "@/stores/documents";
 import { useKbStore } from "@/stores/kb";
 import ChatView from "@/views/ChatView.vue";
 import DocumentsView from "@/views/DocumentsView.vue";
@@ -29,9 +33,35 @@ const pages: { key: PageKey; label: string; icon: Component }[] = [
 ];
 
 const kbStore = useKbStore();
+const docStore = useDocumentsStore();
+const { status } = storeToRefs(kbStore);
 const activePage = ref<PageKey>("chat");
 const collapsed = ref(false);
 const mobileNavOpen = ref(false);
+const staleTask = ref<TaskOut | null>(null);
+const rebuildingStale = ref(false);
+const staleRebuildError = ref("");
+
+async function rebuildStale(): Promise<void> {
+  rebuildingStale.value = true;
+  staleTask.value = null;
+  staleRebuildError.value = "";
+  try {
+    const result = await pollTask(await api.startReindexTask({ staleOnly: true }), (task) => {
+      staleTask.value = task;
+    });
+    if (result.failed > 0) {
+      staleRebuildError.value = `有 ${result.failed} 篇文档重建失败`;
+    } else if (result.status === "FAILED") {
+      staleRebuildError.value = "重建任务失败";
+    }
+    await docStore.refreshIndexState();
+  } catch (err) {
+    staleRebuildError.value = err instanceof Error ? err.message : "重建任务请求失败";
+  } finally {
+    rebuildingStale.value = false;
+  }
+}
 
 function selectPage(page: PageKey): void {
   activePage.value = page;
@@ -128,6 +158,31 @@ onMounted(() => {
           <MenuIcon class="size-4" />
         </Button>
         <span class="text-sm font-semibold">MyRAG 个人知识库</span>
+      </div>
+
+      <div
+        v-if="(status?.staleDocumentCount ?? 0) > 0 || rebuildingStale || staleRebuildError"
+        class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100"
+      >
+        <div role="status">
+          <p v-if="status && status.staleDocumentCount > 0" class="font-medium">
+            模型已变更，有 {{ status.staleDocumentCount }} 篇文档待重建
+          </p>
+          <p v-if="rebuildingStale">
+            {{ staleTask ? `重建中 ${staleTask.completed}/${staleTask.total}` : "正在提交重建任务…" }}
+          </p>
+          <p v-if="staleRebuildError">{{ staleRebuildError }}</p>
+        </div>
+        <Button
+          v-if="(status?.staleDocumentCount ?? 0) > 0"
+          variant="outline"
+          size="sm"
+          type="button"
+          :disabled="rebuildingStale"
+          @click="rebuildStale"
+        >
+          一键重建
+        </Button>
       </div>
 
       <main class="flex min-h-0 flex-1 flex-col overflow-y-auto">

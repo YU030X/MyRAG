@@ -1,50 +1,72 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 
-import { api } from "@/api/client";
-import type { ChunkItem, DocumentItem } from "@/api/types";
+import { api, pollTask } from "@/api/client";
+import type { ChunkItem, DocumentItem, TaskOut } from "@/api/types";
 import { useKbStore } from "./kb";
 
 export const useDocumentsStore = defineStore("documents", () => {
   const documents = ref<DocumentItem[]>([]);
   const loading = ref(false);
   const uploading = ref(false);
+  const task = ref<TaskOut | null>(null);
+  const taskRunning = ref(false);
   const error = ref("");
   const searchQuery = ref("");
+  let loadId = 0;
 
   const previewDoc = ref<DocumentItem | null>(null);
   const previewChunks = ref<ChunkItem[]>([]);
   const previewLoading = ref(false);
 
   async function loadDocuments(kbId: string): Promise<void> {
+    const id = ++loadId;
     if (!kbId) {
       documents.value = [];
+      loading.value = false;
       return;
     }
     loading.value = true;
     error.value = "";
     try {
-      documents.value = await api.listDocuments(kbId, searchQuery.value);
+      const list = await api.listDocuments(kbId, searchQuery.value);
+      if (id === loadId) documents.value = list;
     } catch (err) {
-      error.value = err instanceof Error ? err.message : "加载文档失败";
+      if (id === loadId) error.value = err instanceof Error ? err.message : "加载文档失败";
     } finally {
-      loading.value = false;
+      if (id === loadId) loading.value = false;
     }
   }
 
-  async function uploadFile(kbId: string, file: File, title?: string): Promise<DocumentItem> {
-    uploading.value = true;
+  async function refreshIndexState(): Promise<void> {
+    const kbStore = useKbStore();
+    await Promise.all([kbStore.refreshStatus(), kbStore.loadKbs()]);
+    await loadDocuments(kbStore.activeKbId);
+  }
+
+  async function runTask(start: () => Promise<TaskOut>): Promise<void> {
+    if (taskRunning.value) return;
+    taskRunning.value = true;
+    task.value = null;
     error.value = "";
     try {
-      const doc = await api.uploadDocument(kbId, file, title);
-      await Promise.all([loadDocuments(kbId), useKbStore().loadKbs()]);
-      return doc;
+      await pollTask(await start(), (update) => {
+        task.value = update;
+      });
+      await refreshIndexState();
     } catch (err) {
-      error.value = err instanceof Error ? err.message : "上传文档失败";
-      throw err;
+      error.value = err instanceof Error ? err.message : "文档任务请求失败";
     } finally {
-      uploading.value = false;
+      taskRunning.value = false;
     }
+  }
+
+  function uploadFiles(kbId: string, files: File[]): Promise<void> {
+    return runTask(() => api.uploadDocumentsBatch(kbId, files));
+  }
+
+  function reindexKb(kbId: string): Promise<void> {
+    return runTask(() => api.startReindexTask({ kbId }));
   }
 
   async function importWebUrl(kbId: string, url: string, title?: string): Promise<DocumentItem> {
@@ -65,13 +87,13 @@ export const useDocumentsStore = defineStore("documents", () => {
   async function reindex(doc: DocumentItem): Promise<void> {
     error.value = "";
     await api.reindexDocument(doc.id);
-    await Promise.all([loadDocuments(doc.kbId), useKbStore().loadKbs()]);
+    await refreshIndexState();
   }
 
   async function remove(doc: DocumentItem): Promise<void> {
     error.value = "";
     await api.deleteDocument(doc.id);
-    await Promise.all([loadDocuments(doc.kbId), useKbStore().loadKbs()]);
+    await refreshIndexState();
   }
 
   async function openChunksPreview(doc: DocumentItem): Promise<void> {
@@ -94,13 +116,17 @@ export const useDocumentsStore = defineStore("documents", () => {
     documents,
     loading,
     uploading,
+    task,
+    taskRunning,
     error,
     searchQuery,
     previewDoc,
     previewChunks,
     previewLoading,
     loadDocuments,
-    uploadFile,
+    uploadFiles,
+    reindexKb,
+    refreshIndexState,
     importWebUrl,
     reindex,
     remove,

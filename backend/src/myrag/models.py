@@ -23,6 +23,7 @@ class StatusResponse(ApiModel):
     rerank_configured: bool
     rerank_model: str
     data_dir: str
+    stale_document_count: int = 0
 
 
 class KnowledgeBaseCreate(ApiModel):
@@ -56,7 +57,7 @@ class DocumentOut(ApiModel):
     title: str
     source_type: str
     source_url: str | None = None
-    status: str
+    status: Literal["INDEXING", "READY", "STALE", "FAILED"]
     error_message: str | None = None
     chunk_count: int
     created_at: str
@@ -69,6 +70,33 @@ class KnowledgeBaseReindexOut(ApiModel):
     succeeded: int
     failed: int
     documents: list[DocumentOut]
+
+
+class TaskItemOut(ApiModel):
+    title: str
+    status: Literal["PENDING", "RUNNING", "READY", "SKIPPED", "FAILED"]
+    doc_id: str | None = None
+    error_message: str | None = None
+
+
+class TaskOut(ApiModel):
+    id: str
+    kind: Literal["batch_upload", "reindex_kb", "reindex_stale"]
+    kb_id: str | None
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
+    total: int
+    completed: int = 0
+    succeeded: int = 0
+    skipped: int = 0
+    failed: int = 0
+    items: list[TaskItemOut]
+    created_at: str
+    updated_at: str
+
+
+class ReindexTaskRequest(ApiModel):
+    kb_id: str | None = None
+    stale_only: bool = False
 
 
 class ChunkOut(ApiModel):

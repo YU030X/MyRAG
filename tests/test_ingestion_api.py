@@ -108,7 +108,9 @@ def test_reindex_knowledge_base(client, missing_source) -> None:
     kb_id = http.post("/api/knowledge-bases", json={"name": "个人笔记"}).json()["id"]
     documents_url = f"/api/knowledge-bases/{kb_id}/documents"
     first, second = [
-        http.post(documents_url, files={"file": (filename, b"Index this.", "text/plain")}).json()
+        http.post(
+            documents_url, files={"file": (filename, f"Index {filename}.".encode(), "text/plain")}
+        ).json()
         for filename in ("first.txt", "second.txt")
     ]
     chunks_url = f"/api/documents/{second['id']}/chunks"

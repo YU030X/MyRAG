@@ -25,6 +25,10 @@ class NotFoundError(Exception):
     """资源不存在。"""
 
 
+class DuplicateDocumentError(Exception):
+    """知识库内已有相同文件内容。"""
+
+
 type _EmbeddingResult = tuple[list[bytes | None], int | None, str | None, str | None]
 
 
@@ -128,7 +132,7 @@ def _store_chunks(
         )
 
 
-def _require_knowledge_base(conn: Connection, kb_id: str) -> None:
+def require_knowledge_base(conn: Connection, kb_id: str) -> None:
     kb = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
     if kb is None:
         raise NotFoundError("知识库不存在")
@@ -136,11 +140,41 @@ def _require_knowledge_base(conn: Connection, kb_id: str) -> None:
 
 def _check_knowledge_base(db: Database, kb_id: str) -> None:
     with db.connect() as conn:
-        _require_knowledge_base(conn, kb_id)
+        require_knowledge_base(conn, kb_id)
+
+
+def _check_file_hash(db: Database, kb_id: str, content_hash: str) -> None:
+    with db.connect() as conn:
+        require_knowledge_base(conn, kb_id)
+        existing = conn.execute(
+            "SELECT title FROM documents "
+            "WHERE kb_id = ? AND content_hash = ? AND status != 'FAILED' LIMIT 1",
+            (kb_id, content_hash),
+        ).fetchone()
+    if existing is not None:
+        raise DuplicateDocumentError(f"知识库中已存在相同内容文档「{existing['title']}」")
+
+
+def mark_stale_documents(conn: Connection, embedding_model: str) -> None:
+    # 旧库的扁平切片没有子块，新库的父块通常不存向量。
+    conn.execute(
+        """
+        UPDATE documents SET status = 'STALE', updated_at = ?
+        WHERE status = 'READY' AND EXISTS (
+            SELECT 1 FROM chunks AS c
+            WHERE c.doc_id = documents.id
+              AND (c.embedding IS NOT NULL OR c.chunk_role = 'child' OR NOT EXISTS (
+                  SELECT 1 FROM chunks AS child WHERE child.parent_id = c.id
+              ))
+              AND (CASE WHEN c.embedding IS NOT NULL THEN COALESCE(c.embedding_model, '')
+                   END) IS NOT NULLIF(?, '')
+        )
+        """,
+        (utc_now(), embedding_model),
+    )
 
 
 def _prepare_new_document(
-    settings: Settings,
     content: bytes,
     *,
     kb_id: str,
@@ -164,9 +198,6 @@ def _prepare_new_document(
     if not chunks:
         raise ParseError(empty_chunk_error)
 
-    file_path = settings.files_dir / rel_path
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_bytes(content)
     return parsed.source_type, doc_title.strip()[:200], rel_path, chunks
 
 
@@ -179,13 +210,14 @@ def _insert_document(
     source_type: str,
     source_url: str | None,
     rel_path: str,
+    files_dir: Path,
     content: bytes,
+    content_hash: str,
     parents: list[ChunkData],
     children: list[ChunkData],
     embedding_result: _EmbeddingResult,
     vector_cache: VectorIndexCache | None,
 ) -> DocumentOut:
-    content_hash = hashlib.sha256(content).hexdigest()
     _, _, _, embed_error = embedding_result
     now = utc_now()
     status = "FAILED" if embed_error else "READY"
@@ -224,6 +256,9 @@ def _insert_document(
         conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         assert row is not None
+        file_path = files_dir / rel_path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(content)
     if vector_cache is not None:
         vector_cache.invalidate(kb_id)
     return row_to_document(row)
@@ -236,6 +271,7 @@ async def _ingest_document(
     *,
     kb_id: str,
     content: bytes,
+    content_hash: str,
     title: str | None,
     filename: str = "",
     source_url: str | None = None,
@@ -244,7 +280,6 @@ async def _ingest_document(
     doc_id = str(uuid.uuid4())
     source_type, doc_title, rel_path, parents = await asyncio.to_thread(
         _prepare_new_document,
-        settings,
         content,
         kb_id=kb_id,
         doc_id=doc_id,
@@ -263,7 +298,9 @@ async def _ingest_document(
         source_type=source_type,
         source_url=source_url,
         rel_path=rel_path,
+        files_dir=settings.files_dir,
         content=content,
+        content_hash=content_hash,
         parents=parents,
         children=children,
         embedding_result=embedding_result,
@@ -285,13 +322,15 @@ async def ingest_file(
     if not content:
         raise ParseError("上传的文件为空")
 
-    await asyncio.to_thread(_check_knowledge_base, db, kb_id)
+    content_hash = await asyncio.to_thread(lambda: hashlib.sha256(content).hexdigest())
+    await asyncio.to_thread(_check_file_hash, db, kb_id, content_hash)
     return await _ingest_document(
         db,
         settings,
         llm_client,
         kb_id=kb_id,
         content=content,
+        content_hash=content_hash,
         title=title,
         filename=filename,
         vector_cache=vector_cache,
@@ -333,6 +372,7 @@ async def ingest_url(
         llm_client,
         kb_id=kb_id,
         content=content,
+        content_hash=hashlib.sha256(content).hexdigest(),
         title=title,
         source_url=final_url,
         vector_cache=vector_cache,
@@ -438,14 +478,47 @@ async def reindex_document(
     )
 
 
-def _list_document_ids(db: Database, kb_id: str) -> list[str]:
+def list_reindex_documents(
+    db: Database, kb_id: str | None, *, stale_only: bool = False
+) -> list[Row]:
     with db.connect() as conn:
-        _require_knowledge_base(conn, kb_id)
-        rows = conn.execute(
-            "SELECT id FROM documents WHERE kb_id = ? ORDER BY created_at ASC",
-            (kb_id,),
+        if kb_id is not None:
+            require_knowledge_base(conn, kb_id)
+        scope = "kb_id = ?" if kb_id is not None else "1"
+        stale = "AND status = 'STALE'" if stale_only else ""
+        return conn.execute(
+            f"SELECT id, title FROM documents WHERE {scope} {stale} ORDER BY created_at ASC",
+            () if kb_id is None else (kb_id,),
         ).fetchall()
-    return [row["id"] for row in rows]
+
+
+async def reindex_task_document(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    doc_id: str,
+    vector_cache: VectorIndexCache,
+) -> DocumentOut:
+    with db.connect() as conn:
+        row = conn.execute(
+            "UPDATE documents SET status = 'INDEXING', error_message = NULL, updated_at = ? "
+            "WHERE id = ? RETURNING kb_id",
+            (utc_now(), doc_id),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("文档不存在")
+    vector_cache.invalidate(row["kb_id"])
+    try:
+        return await reindex_document(
+            db, settings, llm_client, doc_id=doc_id, vector_cache=vector_cache
+        )
+    except asyncio.CancelledError:
+        _mark_document_failed(db, doc_id, "重建任务已取消", vector_cache)
+        raise
+    except Exception as exc:
+        _mark_document_failed(db, doc_id, str(exc), vector_cache)
+        raise
 
 
 def _mark_document_failed(
@@ -458,6 +531,8 @@ def _mark_document_failed(
             (error_message, utc_now(), doc_id),
         )
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if row is None:
+            raise NotFoundError("文档不存在")
     if vector_cache is not None:
         vector_cache.invalidate(row["kb_id"])
     return row_to_document(row)
@@ -471,9 +546,10 @@ async def reindex_knowledge_base(
     kb_id: str,
     vector_cache: VectorIndexCache | None = None,
 ) -> KnowledgeBaseReindexOut:
-    doc_ids = await asyncio.to_thread(_list_document_ids, db, kb_id)
+    rows = await asyncio.to_thread(list_reindex_documents, db, kb_id)
     documents: list[DocumentOut] = []
-    for doc_id in doc_ids:
+    for row in rows:
+        doc_id = row["id"]
         try:
             document = await reindex_document(
                 db, settings, llm_client, doc_id=doc_id, vector_cache=vector_cache
@@ -523,7 +599,7 @@ def delete_knowledge_base(
 ) -> None:
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        _require_knowledge_base(conn, kb_id)
+        require_knowledge_base(conn, kb_id)
         conn.execute("DELETE FROM chunks_fts WHERE kb_id = ?", (kb_id,))
         conn.execute("DELETE FROM knowledge_bases WHERE id = ?", (kb_id,))
 

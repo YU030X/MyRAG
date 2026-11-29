@@ -16,7 +16,13 @@ from myrag.db import Database, utc_now
 from myrag.ingestion import NotFoundError
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.models import CitationItem, MessageOut, TraceStep
-from myrag.retrieval import RetrievalOutput, RetrievedChunk, VectorIndexCache, search_chunks
+from myrag.retrieval import (
+    RerankZone,
+    RetrievalOutput,
+    RetrievedChunk,
+    VectorIndexCache,
+    search_chunks,
+)
 from myrag.tokenizer import extract_tokens
 
 INSUFFICIENT_TAG = "[[INSUFFICIENT_EVIDENCE]]"
@@ -77,6 +83,8 @@ def _build_messages(
     history: list[dict[str, str]],
     candidates: list[RetrievedChunk],
     question: str,
+    *,
+    rerank_zone: RerankZone | None = None,
 ) -> list[dict[str, str]]:
     evidence_blocks: list[str] = []
     for idx, cand in enumerate(candidates, start=1):
@@ -84,7 +92,14 @@ def _build_messages(
         evidence_blocks.append(f"[{idx}] 《{cand.document_title}》（{loc_label}）\n{cand.text}")
     evidence_text = "\n\n---\n\n".join(evidence_blocks)
 
-    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    system_prompt = SYSTEM_PROMPT
+    if rerank_zone == "ambiguous":
+        system_prompt += (
+            "\n本次检索处于灰区置信度。请严格核对 <evidence> 是否包含回答问题的直接依据。"
+            f"若片段仅沾边或不足以回答，务必在回复最开头输出 {INSUFFICIENT_TAG}，"
+            "并说明缺少哪方面的信息。"
+        )
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
     for item in history[-6:]:
         messages.append({"role": item["role"], "content": item["content"]})
     messages.append(
@@ -188,13 +203,10 @@ def _retrieval_steps(result: RetrievalOutput) -> tuple[TraceStep, TraceStep]:
 
     if result.rerank_degraded:
         status, summary = "degraded", "重排失败，使用 RRF 排序"
-    elif result.rerank_fallback_passed:
+    elif result.rerank_zone == "ambiguous":
         status = "ok"
-        summary = (
-            f"低分保底放行（第 {result.rerank_fallback_tier} 档），"
-            f"保留 {result.rerank_kept_count} 条"
-        )
-    elif result.reranked and not result.rerank_kept_count:
+        summary = f"灰区放行（交由模型复核），保留 {result.rerank_kept_count} 条"
+    elif result.rerank_zone == "refused":
         status, summary = "refused", "重排未达到证据置信度阈值"
     elif result.reranked:
         status, summary = "ok", f"重排完成，保留 {result.rerank_kept_count} 条"
@@ -215,11 +227,10 @@ def _retrieval_steps(result: RetrievalOutput) -> tuple[TraceStep, TraceStep]:
     )
     if result.rerank_degraded:
         rerank.detail["degradedReason"] = result.rerank_degraded
-    if result.rerank_fallback_passed:
-        rerank.detail["fallbackPassed"] = True
-        rerank.detail["fallbackTier"] = result.rerank_fallback_tier
-        if result.rerank_lead_ratio is not None:
-            rerank.detail["leadRatio"] = result.rerank_lead_ratio
+    elif result.reranked:
+        rerank.detail["zone"] = result.rerank_zone
+        if result.rerank_z_score is not None:
+            rerank.detail["zScore"] = result.rerank_z_score
     return retrieval, rerank
 
 
@@ -413,7 +424,9 @@ async def ask(
     )
     trace = [rewrite, *_retrieval_steps(retrieval)]
     if retrieval.candidates:
-        messages = _build_messages(history, retrieval.candidates, question)
+        messages = _build_messages(
+            history, retrieval.candidates, question, rerank_zone=retrieval.rerank_zone
+        )
         start = perf_counter()
         raw_answer = await llm_client.chat(messages)
         duration_ms = int((perf_counter() - start) * 1000)
@@ -489,7 +502,9 @@ async def ask_stream(
         return
 
     yield {"event": "stage", "data": {"stage": "generating"}}
-    messages = _build_messages(history, retrieval.candidates, question)
+    messages = _build_messages(
+        history, retrieval.candidates, question, rerank_zone=retrieval.rerank_zone
+    )
 
     raw_chunks: list[str] = []
     prefix_buf = ""
@@ -503,16 +518,16 @@ async def ask_stream(
             if not prefix_resolved:
                 prefix_buf += delta
                 # 等收够判断 [[INSUFFICIENT_EVIDENCE]] 前缀后再向外吐字，避免闪现内部标记
-                if len(prefix_buf) < len(INSUFFICIENT_TAG) and INSUFFICIENT_TAG.startswith(
-                    prefix_buf.lstrip()
-                ):
-                    continue
-                prefix_resolved = True
                 cleaned = prefix_buf.lstrip()
+                if len(cleaned) < len(INSUFFICIENT_TAG) and INSUFFICIENT_TAG.startswith(cleaned):
+                    continue
                 if cleaned.startswith(INSUFFICIENT_TAG):
                     cleaned = cleaned[len(INSUFFICIENT_TAG) :].lstrip(" ：:\n\r\t")
+                    if not cleaned:
+                        continue
                 else:
                     cleaned = prefix_buf
+                prefix_resolved = True
                 if cleaned:
                     yield {"event": "delta", "data": {"text": cleaned}}
             else:

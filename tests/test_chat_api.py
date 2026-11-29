@@ -423,11 +423,86 @@ def test_low_rerank_score_refuses_without_calling_chat(rerank_client, stream: bo
     _, retrieval, rerank, generate = msg["trace"]
     assert retrieval["detail"]["selectedCount"] == 0
     assert (rerank["step"], rerank["status"]) == ("rerank", "refused")
-    assert rerank["detail"] == {"inputCount": 2, "keptCount": 0, "topScore": 0.299}
+    assert rerank["detail"] == {
+        "inputCount": 2, "keptCount": 0, "topScore": 0.299, "zone": "refused", "zScore": 1.0,
+    }
     assert (generate["step"], generate["status"]) == ("generate", "refused")
     assert generate["durationMs"] == 0
     assert http.get(url).json()[-1] == msg
     assert len(fake_llm.chat_calls) == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_gray_zone_prompts_model_to_review_evidence_and_cleans_refusal(rerank_client, stream):
+    http, llm, reranker = rerank_client
+    reranker.scores = (0.2,)
+    kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
+    upload = http.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={"file": ("policy.txt", "加班餐补标准为每晚 50 元。".encode(), "text/plain")},
+    )
+    assert upload.status_code == 201
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+    url = f"/api/conversations/{conv_id}/messages"
+    refusal = "资料缺少加班餐补审批流程。"
+    llm.stream_chunks = [" " * 26, "[[INSUFFICIENT_", "EVIDENCE]]", " ：", refusal]
+    llm.chat_reply = "".join(llm.stream_chunks)
+
+    response = http.post(
+        f"{url}/stream" if stream else url, json={"question": "加班餐补怎么审批？"}
+    )
+    assert response.status_code == 200
+    if stream:
+        events = _parse_sse_events(response.text)
+        assert events[-1][0] == "done"
+        assert "".join(data["text"] for name, data in events if name == "delta") == refusal
+        msg = events[-1][1]
+        assert [data for name, data in events if name == "trace_step"] == msg["trace"]
+    else:
+        msg = response.json()
+    (messages,) = llm.chat_calls
+    assert messages[0]["role"] == "system"
+    prompt = messages[0]["content"].splitlines()[-1]
+    assert "灰区置信度" in prompt
+    assert "<evidence>" in prompt and "直接依据" in prompt
+    assert "回复最开头输出 [[INSUFFICIENT_EVIDENCE]]" in prompt
+    assert msg["content"] == refusal
+    assert msg["insufficientEvidence"] is True
+    assert msg["citations"] == []
+    _, _, rerank, generate = msg["trace"]
+    assert rerank["status"] == "ok"
+    assert rerank["summary"] == "灰区放行（交由模型复核），保留 1 条"
+    assert rerank["detail"] == {
+        "inputCount": 1, "keptCount": 1, "topScore": 0.2, "zone": "ambiguous", "zScore": 0.0,
+    }
+    assert (generate["step"], generate["status"]) == ("generate", "refused")
+    assert http.get(url).json()[-1] == msg
+
+
+def test_message_history_reads_legacy_rerank_trace(client) -> None:
+    http, _ = client
+    kb_id = http.post("/api/knowledge-bases", json={"name": "历史知识库"}).json()["id"]
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+    url = f"/api/conversations/{conv_id}/messages"
+    response = http.post(url, json={"question": "有什么资料？"})
+    assert response.status_code == 200
+    message = response.json()
+    legacy_trace = [{
+        "step": "rerank",
+        "status": "ok",
+        "durationMs": 17,
+        "summary": "低分保底放行（第 1 档），保留 1 条",
+        "detail": {
+            "inputCount": 3, "keptCount": 1, "topScore": 0.05,
+            "fallbackPassed": True, "fallbackTier": 1, "leadRatio": 5.0,
+        },
+    }]
+    with http.app.state.db.connect() as conn:
+        conn.execute(
+            "UPDATE messages SET trace_json = ? WHERE id = ?",
+            (json.dumps(legacy_trace, ensure_ascii=False), message["id"]),
+        )
+    assert http.get(url).json()[-1]["trace"] == legacy_trace
 
 
 def test_chat_can_skip_rerank_per_request(rerank_client) -> None:

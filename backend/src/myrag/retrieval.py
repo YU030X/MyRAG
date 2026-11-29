@@ -5,7 +5,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from sqlite3 import Row
-from statistics import median
+from statistics import median, pstdev
 from threading import Lock
 from time import perf_counter
 from typing import Any, Literal
@@ -16,6 +16,8 @@ from myrag.config import Settings
 from myrag.db import Database
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.tokenizer import build_fts5_query
+
+RerankZone = Literal["confident", "ambiguous", "refused"]
 
 _CHUNK_SELECT = """
 SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
@@ -122,10 +124,11 @@ class RetrievalOutput:
     rerank_ms: int = 0
     embedding_degraded: str | None = None
     rerank_degraded: str | None = None
-    rerank_fallback_passed: bool = False
     adjacent_expanded_count: int = 0
-    rerank_fallback_tier: int | None = None
-    rerank_lead_ratio: float | None = None
+    rerank_zone: RerankZone | None = None
+    rerank_z_score: float | None = None
+    rerank_median_score: float | None = None
+    rerank_top_candidate: RetrievedChunk | None = None
 
 
 def _placeholders(count: int) -> str:
@@ -204,8 +207,9 @@ async def search_chunks(
         candidates = await asyncio.to_thread(_map_to_parents, db, candidates)
     retrieval_ms = int((perf_counter() - retrieval_start) * 1000)
     reranked = False
-    fallback_tier = None
-    lead_ratio = None
+    rerank_zone: RerankZone | None = None
+    z_score = median_score = None
+    top_candidate = None
     top_score = None
     rerank_input_count = rerank_kept_count = rerank_ms = 0
     rerank_degraded = None
@@ -227,29 +231,28 @@ async def search_chunks(
             rerank_degraded = f"重排调用失败，已回退 RRF 排序（{type(exc).__name__}）"
         else:
             reranked = True
-            top_score = scores[0][1] if scores else None
-            cutoff = threshold
-            if top_score is not None and top_score < threshold:
-                cutoff = None
-                if top_score >= 0.01:
-                    top_cand = pool[scores[0][0]]
-                    if (
-                        top_cand.keyword_score is not None
-                        and top_cand.vector_score is not None
-                        and top_cand.vector_score >= effective_min_vec_score
-                    ):
-                        if len(scores) >= 2:
-                            background_score = scores[min(3, len(scores) - 1)][1]
-                            median_score = median(score for _, score in scores)
-                            baseline = max(background_score, median_score, 1e-6)
-                            lead_ratio = top_score / baseline
-                        if top_score >= 0.03:
-                            if lead_ratio is None or lead_ratio >= 3.0:
-                                fallback_tier = 1
-                                cutoff = max(0.03, top_score * 0.5)
-                        elif lead_ratio is not None and lead_ratio >= 10.0:
-                            fallback_tier = 2
-                            cutoff = max(0.01, top_score * 0.5)
+            rerank_zone = "refused"
+            cutoff = None
+            if scores:
+                top_index, top_score = scores[0]
+                top_candidate = pool[top_index]
+                score_values = [score for _, score in scores]
+                count = len(score_values)
+                mean_score = sum(score_values) / count
+                median_score = median(score_values)
+                std_score = pstdev(score_values) if count >= 2 else 0.0
+                z_score = (top_score - mean_score) / std_score if std_score > 1e-6 else 0.0
+                if top_score >= threshold:
+                    rerank_zone = "confident"
+                    cutoff = threshold
+                elif (
+                    top_candidate.keyword_score is not None
+                    and top_candidate.vector_score is not None
+                    and top_candidate.vector_score >= effective_min_vec_score
+                    and (count == 1 or (z_score >= 1.8 and top_score > median_score))
+                ):
+                    rerank_zone = "ambiguous"
+                    cutoff = median_score + 0.5 * (top_score - median_score)
             candidates = []
             if cutoff is not None:
                 candidates = [
@@ -262,8 +265,14 @@ async def search_chunks(
                 excluded_ids = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
         rerank_ms = int((perf_counter() - rerank_start) * 1000)
 
+    effective_limit = min(limit, 3) if rerank_zone == "ambiguous" else limit
     selected, adjacent_expanded_count = await asyncio.to_thread(
-        _select_candidates, db, candidates, limit, expand_adjacent and map_to_parent, excluded_ids
+        _select_candidates,
+        db,
+        candidates,
+        effective_limit,
+        expand_adjacent and map_to_parent and rerank_zone != "ambiguous",
+        excluded_ids,
     )
     return RetrievalOutput(
         mode=mode,
@@ -280,12 +289,11 @@ async def search_chunks(
         rerank_ms=rerank_ms,
         embedding_degraded=embedding_degraded,
         rerank_degraded=rerank_degraded,
-        rerank_fallback_passed=fallback_tier is not None,
         adjacent_expanded_count=adjacent_expanded_count,
-        rerank_fallback_tier=fallback_tier,
-        rerank_lead_ratio=(
-            round(lead_ratio, 1) if fallback_tier is not None and lead_ratio is not None else None
-        ),
+        rerank_zone=rerank_zone,
+        rerank_z_score=round(z_score, 2) if z_score is not None else None,
+        rerank_median_score=median_score,
+        rerank_top_candidate=top_candidate,
     )
 
 

@@ -58,8 +58,30 @@ function formatScore(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(3) : String(value ?? "");
 }
 
+function formatZScore(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? value.toFixed(2) : "";
+}
+
 function formatLeadRatio(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(1)}x` : "";
+}
+
+function isAmbiguousStep(step?: TraceStep): boolean {
+  return step?.step === "rerank" && step.detail?.zone === "ambiguous";
+}
+
+function stepStatusLabel(step: TraceStep): string {
+  if (isAmbiguousStep(step)) return "灰区复核";
+  return statusLabels[step.status];
+}
+
+function stepStatusClass(step: TraceStep): string {
+  if (step.status === "degraded") return "text-amber-700 dark:text-amber-400";
+  if (step.status === "refused") return "text-red-600 dark:text-red-400";
+  if (isAmbiguousStep(step)) {
+    return "rounded bg-secondary px-1.5 py-0.5 text-[10.5px] font-medium text-foreground/80";
+  }
+  return "text-muted-foreground";
 }
 
 const indicatorClass = computed(() => {
@@ -69,10 +91,11 @@ const indicatorClass = computed(() => {
   return "bg-emerald-600 dark:bg-emerald-400";
 });
 
-function nodeDotClass(status?: TraceStep["status"]): string {
-  if (status === "ok") return "bg-emerald-600 dark:bg-emerald-400";
-  if (status === "degraded") return "bg-amber-600 dark:bg-amber-400";
-  if (status === "refused") return "bg-red-600 dark:bg-red-400";
+function nodeDotClass(step?: TraceStep): string {
+  if (isAmbiguousStep(step)) return "bg-sky-600 dark:bg-sky-400";
+  if (step?.status === "ok") return "bg-emerald-600 dark:bg-emerald-400";
+  if (step?.status === "degraded") return "bg-amber-600 dark:bg-amber-400";
+  if (step?.status === "refused") return "bg-red-600 dark:bg-red-400";
   return "bg-muted-foreground";
 }
 </script>
@@ -108,22 +131,13 @@ function nodeDotClass(status?: TraceStep["status"]): string {
       <li v-for="{ key, label, step } in rows" :key="key" class="relative space-y-0.5">
         <span
           class="absolute top-[5px] -left-[19px] size-[5px] rounded-full"
-          :class="nodeDotClass(step?.status)"
+          :class="nodeDotClass(step)"
         />
         <div class="flex flex-wrap items-baseline gap-2">
           <span class="font-medium text-foreground/85">{{ label }}</span>
           <template v-if="step">
-            <span
-              class="text-[11px]"
-              :class="
-                step.status === 'degraded'
-                  ? 'text-amber-700 dark:text-amber-400'
-                  : step.status === 'refused'
-                    ? 'text-red-600 dark:text-red-400'
-                    : 'text-muted-foreground'
-              "
-            >
-              {{ statusLabels[step.status] }}
+            <span class="text-[11px]" :class="stepStatusClass(step)">
+              {{ stepStatusLabel(step) }}
             </span>
             <span class="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
               {{ step.durationMs }}ms
@@ -147,7 +161,9 @@ function nodeDotClass(status?: TraceStep["status"]): string {
               · 相邻扩展 +{{ adjacentExpandedCount }} 条</span
             ><span v-if="step.detail.topScore != null">
               · 最高分 {{ formatScore(step.detail.topScore) }}</span
-            ><span v-if="step.detail.leadRatio != null">
+            ><span v-if="formatZScore(step.detail.zScore)">
+              · Z={{ formatZScore(step.detail.zScore) }}</span
+            ><span v-else-if="formatLeadRatio(step.detail.leadRatio)">
               · 领先 {{ formatLeadRatio(step.detail.leadRatio) }}</span
             >
           </p>

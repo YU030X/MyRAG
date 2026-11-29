@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     locator_json TEXT NOT NULL,
     embedding BLOB,
     embedding_dim INTEGER,
-    embedding_model TEXT
+    embedding_model TEXT,
+    parent_id TEXT REFERENCES chunks(id) ON DELETE CASCADE,
+    chunk_role TEXT NOT NULL DEFAULT 'parent'
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -104,6 +106,21 @@ class Database:
                 conn.execute(
                     "ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            chunk_columns = {row["name"] for row in conn.execute("PRAGMA table_info(chunks)")}
+            if "parent_id" not in chunk_columns:
+                conn.execute(
+                    "ALTER TABLE chunks ADD COLUMN parent_id TEXT REFERENCES chunks(id) "
+                    "ON DELETE CASCADE"
+                )
+            if "chunk_role" not in chunk_columns:
+                conn.execute(
+                    "ALTER TABLE chunks ADD COLUMN chunk_role TEXT NOT NULL DEFAULT 'parent'"
+                )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_parent_id ON chunks(parent_id)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chunks_role "
+                "ON chunks(doc_id, chunk_role, chunk_index)"
+            )
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:

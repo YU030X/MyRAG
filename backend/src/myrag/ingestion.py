@@ -11,7 +11,7 @@ from sqlite3 import Connection, Row
 import httpx
 import numpy as np
 
-from myrag.chunker import ChunkData, chunk_document
+from myrag.chunker import ChunkData, build_child_chunks, chunk_document
 from myrag.config import Settings
 from myrag.db import Database, utc_now
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
@@ -78,23 +78,30 @@ async def _compute_embeddings(
 
 
 def _store_chunks(
-    conn: object,
+    conn: Connection,
     *,
     doc_id: str,
     kb_id: str,
-    chunks: list[ChunkData],
-    embeddings: list[bytes | None],
-    embedding_dim: int | None,
-    embedding_model: str | None,
+    parents: list[ChunkData],
+    children: list[ChunkData],
+    embedding_result: _EmbeddingResult,
 ) -> None:
-    for chunk, emb_blob in zip(chunks, embeddings, strict=True):
+    embeddings, embedding_dim, embedding_model, _ = embedding_result
+    parent_ids: dict[int, str] = {}
+    all_embeddings = [None] * len(parents) + embeddings
+    for chunk, emb_blob in zip([*parents, *children], all_embeddings, strict=True):
         chunk_id = str(uuid.uuid4())
-        conn.execute(  # type: ignore[attr-defined]
+        parent_id = None
+        if chunk.parent_index is None:
+            parent_ids[chunk.chunk_index] = chunk_id
+        else:
+            parent_id = parent_ids[chunk.parent_index]
+        conn.execute(
             """
             INSERT INTO chunks (
                 id, doc_id, kb_id, chunk_index, heading_path, text, locator_json,
-                embedding, embedding_dim, embedding_model
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                embedding, embedding_dim, embedding_model, parent_id, chunk_role
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 chunk_id,
@@ -107,10 +114,14 @@ def _store_chunks(
                 emb_blob,
                 embedding_dim if emb_blob is not None else None,
                 embedding_model if emb_blob is not None else None,
+                parent_id,
+                chunk.chunk_role,
             ),
         )
+        if chunk.chunk_role == "parent":
+            continue
         tokens = tokenize_for_index(format_chunk_model_input(chunk.heading_path, chunk.text))
-        conn.execute(  # type: ignore[attr-defined]
+        conn.execute(
             "INSERT INTO chunks_fts (chunk_id, kb_id, doc_id, tokens) VALUES (?, ?, ?, ?)",
             (chunk_id, kb_id, doc_id, tokens),
         )
@@ -168,11 +179,12 @@ def _insert_document(
     source_url: str | None,
     rel_path: str,
     content: bytes,
-    chunks: list[ChunkData],
+    parents: list[ChunkData],
+    children: list[ChunkData],
     embedding_result: _EmbeddingResult,
 ) -> DocumentOut:
     content_hash = hashlib.sha256(content).hexdigest()
-    embeddings, dim, model_name, embed_error = embedding_result
+    _, _, _, embed_error = embedding_result
     now = utc_now()
     status = "FAILED" if embed_error else "READY"
 
@@ -194,7 +206,7 @@ def _insert_document(
                 content_hash,
                 status,
                 embed_error,
-                len(chunks),
+                len(parents),
                 now,
                 now,
             ),
@@ -203,10 +215,9 @@ def _insert_document(
             conn,
             doc_id=doc_id,
             kb_id=kb_id,
-            chunks=chunks,
-            embeddings=embeddings,
-            embedding_dim=dim,
-            embedding_model=model_name,
+            parents=parents,
+            children=children,
+            embedding_result=embedding_result,
         )
         conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
@@ -226,7 +237,7 @@ async def _ingest_document(
     source_url: str | None = None,
 ) -> DocumentOut:
     doc_id = str(uuid.uuid4())
-    source_type, doc_title, rel_path, chunks = await asyncio.to_thread(
+    source_type, doc_title, rel_path, parents = await asyncio.to_thread(
         _prepare_new_document,
         settings,
         content,
@@ -236,7 +247,8 @@ async def _ingest_document(
         source_url=source_url,
         title=title,
     )
-    embedding_result = await _compute_embeddings(chunks, settings, llm_client)
+    children = await asyncio.to_thread(build_child_chunks, parents)
+    embedding_result = await _compute_embeddings(children, settings, llm_client)
     return await asyncio.to_thread(
         _insert_document,
         db,
@@ -247,7 +259,8 @@ async def _ingest_document(
         source_url=source_url,
         rel_path=rel_path,
         content=content,
-        chunks=chunks,
+        parents=parents,
+        children=children,
         embedding_result=embedding_result,
     )
 
@@ -340,10 +353,11 @@ def _replace_document_chunks(
     db: Database,
     doc_id: str,
     kb_id: str,
-    chunks: list[ChunkData],
+    parents: list[ChunkData],
+    children: list[ChunkData],
     embedding_result: _EmbeddingResult,
 ) -> DocumentOut:
-    embeddings, dim, model_name, embed_error = embedding_result
+    _, _, _, embed_error = embedding_result
     now = utc_now()
     status = "FAILED" if embed_error else "READY"
 
@@ -354,10 +368,9 @@ def _replace_document_chunks(
             conn,
             doc_id=doc_id,
             kb_id=kb_id,
-            chunks=chunks,
-            embeddings=embeddings,
-            embedding_dim=dim,
-            embedding_model=model_name,
+            parents=parents,
+            children=children,
+            embedding_result=embedding_result,
         )
         conn.execute(
             """
@@ -365,7 +378,7 @@ def _replace_document_chunks(
             SET status = ?, error_message = ?, chunk_count = ?, updated_at = ?
             WHERE id = ?
             """,
-            (status, embed_error, len(chunks), now, doc_id),
+            (status, embed_error, len(parents), now, doc_id),
         )
         conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
         updated = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
@@ -380,14 +393,15 @@ async def reindex_document(
     *,
     doc_id: str,
 ) -> DocumentOut:
-    row, chunks = await asyncio.to_thread(_load_reindex_source, db, settings, doc_id)
-    if chunks is None:
+    row, parents = await asyncio.to_thread(_load_reindex_source, db, settings, doc_id)
+    if parents is None:
         content, final_url = await fetch_url_bytes(row["source_url"])
-        chunks = await asyncio.to_thread(_chunk_web, content, final_url)
+        parents = await asyncio.to_thread(_chunk_web, content, final_url)
 
-    embedding_result = await _compute_embeddings(chunks, settings, llm_client)
+    children = await asyncio.to_thread(build_child_chunks, parents)
+    embedding_result = await _compute_embeddings(children, settings, llm_client)
     return await asyncio.to_thread(
-        _replace_document_chunks, db, doc_id, row["kb_id"], chunks, embedding_result
+        _replace_document_chunks, db, doc_id, row["kb_id"], parents, children, embedding_result
     )
 
 

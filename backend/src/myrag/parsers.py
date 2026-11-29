@@ -72,9 +72,33 @@ def _update_heading_stack(stack: list[tuple[int, str]], level: int, title: str) 
         stack.append((level, title))
 
 
+def _markdown_table(tokens: list[Token], start: int) -> tuple[str, int]:
+    rows: list[str] = []
+    cells: list[str] = []
+    dividers: list[str] = []
+    alignments = {
+        "text-align:left": ":---",
+        "text-align:center": ":---:",
+        "text-align:right": "---:",
+    }
+    i = start + 1
+    while tokens[i].type != "table_close":
+        tok = tokens[i]
+        if tok.type == "th_open":
+            dividers.append(alignments.get(tok.attrGet("style"), "---"))
+        elif tok.type == "inline":
+            cells.append(tok.content.replace("|", r"\|"))
+        elif tok.type == "tr_close":
+            rows.append("| " + " | ".join(cells) + " |")
+            cells.clear()
+        i += 1
+    rows.insert(1, "| " + " | ".join(dividers) + " |")
+    return "\n".join(rows), i + 1
+
+
 def parse_markdown(content: bytes) -> ParsedDocument:
     text = decode_text_bytes(content).replace("\r\n", "\n").replace("\r", "\n")
-    md = MarkdownIt("commonmark")
+    md = MarkdownIt("commonmark").enable("table")
     tokens = md.parse(text)
 
     blocks: list[ParsedBlock] = []
@@ -133,15 +157,34 @@ def parse_markdown(content: bytes) -> ParsedDocument:
             i += 3
             continue
 
+        if tok.type == "table_open":
+            body, i = _markdown_table(tokens, i)
+            if tok.map:
+                blocks.append(
+                    ParsedBlock(
+                        ordinal=len(blocks),
+                        kind="table",
+                        heading_path=tuple(t for _, t in heading_stack),
+                        text=body,
+                        start_line=tok.map[0] + 1,
+                        end_line=tok.map[1],
+                    )
+                )
+            continue
+
         if tok.type in ("fence", "code_block"):
-            body = tok.content.rstrip("\n")
+            body = tok.content
+            if tok.type == "fence":
+                if body and not body.endswith("\n"):
+                    body += "\n"
+                body = f"{tok.markup}{tok.info}\n{body}{tok.markup}"
             if body.strip() and tok.map:
                 blocks.append(
                     ParsedBlock(
                         ordinal=len(blocks),
                         kind="code_block",
                         heading_path=tuple(t for _, t in heading_stack),
-                        text=body,
+                        text=body.rstrip("\n"),
                         start_line=tok.map[0] + 1,
                         end_line=max(tok.map[0] + 1, tok.map[1]),
                     )

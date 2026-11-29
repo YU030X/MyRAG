@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from sqlite3 import Row
 from time import perf_counter
@@ -13,6 +14,13 @@ from myrag.config import Settings
 from myrag.db import Database
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.tokenizer import build_fts5_query
+
+_CHUNK_SELECT = """
+SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
+       c.text, c.locator_json, c.parent_id, d.title AS document_title
+FROM chunks AS c
+JOIN documents AS d ON d.id = c.doc_id
+"""
 
 
 @dataclass(frozen=True)
@@ -29,6 +37,7 @@ class RetrievedChunk:
     keyword_score: float | None
     fusion_score: float
     rerank_score: float | None = None
+    parent_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,9 +70,10 @@ async def search_chunks(
     query: str,
     top_k: int | None = None,
     expand_adjacent: bool = True,
+    map_to_parent: bool = True,
     reranker: Reranker | None = None,
 ) -> RetrievalOutput:
-    """混合检索：关键词与向量召回、RRF 融合及可选重排。"""
+    """召回并重排索引切片，默认聚合为父块后补充相邻上下文。"""
 
     unique_kbs = list(dict.fromkeys(kb_ids))
     if not unique_kbs or not query.strip():
@@ -92,6 +102,7 @@ async def search_chunks(
                     )
 
     candidates = await asyncio.to_thread(_collect_candidates, db, kw_rows, vec_rows)
+    recalled = candidates
     retrieval_ms = int((perf_counter() - retrieval_start) * 1000)
     reranked = False
     top_score = None
@@ -119,11 +130,19 @@ async def search_chunks(
                     if score >= settings.rerank_min_score
                 ]
                 rerank_kept_count = len(candidates)
-                excluded_ids = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
+            if map_to_parent:
+                rejected = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
+                excluded_ids = {c.parent_id or c.chunk_id for c in pool if c.chunk_id in rejected}
+                # 精排池外的召回块也没有被判为低分。
+                excluded_ids -= {
+                    c.parent_id or c.chunk_id for c in recalled if c.chunk_id not in rejected
+                }
         rerank_ms = int((perf_counter() - rerank_start) * 1000)
 
+    if map_to_parent:
+        candidates = await asyncio.to_thread(_map_to_parents, db, candidates)
     selected = await asyncio.to_thread(
-        _select_candidates, db, candidates, limit, expand_adjacent, excluded_ids
+        _select_candidates, db, candidates, limit, expand_adjacent and map_to_parent, excluded_ids
     )
     return RetrievalOutput(
         mode=mode,
@@ -255,13 +274,7 @@ def _collect_candidates(
     id_ph = _placeholders(len(sorted_ids))
     with db.connect() as conn:
         rows = conn.execute(
-            f"""
-            SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
-                   c.text, c.locator_json, d.title AS document_title
-            FROM chunks AS c
-            JOIN documents AS d ON d.id = c.doc_id
-            WHERE c.id IN ({id_ph})
-            """,
+            _CHUNK_SELECT + f"WHERE c.id IN ({id_ph})",
             sorted_ids,
         ).fetchall()
     row_map = {r["id"]: r for r in rows}
@@ -292,6 +305,55 @@ def _row_to_chunk(
         vector_score=vector_score,
         keyword_score=keyword_score,
         fusion_score=fusion_score,
+        parent_id=row["parent_id"],
+    )
+
+
+def _map_to_parents(db: Database, candidates: list[RetrievedChunk]) -> list[RetrievedChunk]:
+    groups: dict[str, list[RetrievedChunk]] = defaultdict(list)
+    for chunk in candidates:
+        if chunk.parent_id is not None:
+            groups[chunk.parent_id].append(chunk)
+    if not groups:
+        return candidates
+
+    with db.connect() as conn:
+        rows = conn.execute(
+            _CHUNK_SELECT + f"WHERE c.id IN ({_placeholders(len(groups))})", tuple(groups)
+        ).fetchall()
+
+    parents = [chunk for chunk in candidates if chunk.parent_id is None]
+    for row in rows:
+        hits = groups[row["id"]]
+        parent = _row_to_chunk(
+            row,
+            max(hit.fusion_score for hit in hits),
+            max((hit.vector_score for hit in hits if hit.vector_score is not None), default=None),
+            max((hit.keyword_score for hit in hits if hit.keyword_score is not None), default=None),
+        )
+        parents.append(
+            replace(
+                parent,
+                rerank_score=max(
+                    (hit.rerank_score for hit in hits if hit.rerank_score is not None), default=None
+                ),
+            )
+        )
+
+    def score(value: float | None) -> float:
+        return value if value is not None else float("-inf")
+
+    order = list(dict.fromkeys(c.parent_id or c.chunk_id for c in candidates))
+    positions = {parent_id: index for index, parent_id in enumerate(order)}
+    return sorted(
+        parents,
+        key=lambda c: (
+            -score(c.rerank_score),
+            -c.fusion_score,
+            -score(c.vector_score),
+            -score(c.keyword_score),
+            positions[c.chunk_id],
+        ),
     )
 
 
@@ -324,12 +386,10 @@ def _select_candidates(
     with db.connect() as conn:
         for seed in seeds:
             adj_rows = conn.execute(
-                """
-                SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
-                       c.text, c.locator_json, d.title AS document_title
-                FROM chunks AS c
-                JOIN documents AS d ON d.id = c.doc_id
+                _CHUNK_SELECT
+                + """
                 WHERE c.doc_id = ?
+                  AND c.chunk_role = 'parent'
                   AND c.chunk_index IN (?, ?)
                 ORDER BY c.chunk_index ASC
                 """,

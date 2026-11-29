@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from threading import get_ident
 
-from myrag import ingestion, retrieval
+from myrag import ingestion, retrieval, services
 from myrag.db import Database
 from myrag.ingestion import ingest_file, reindex_document
 from myrag.llm import LLMRequestError
@@ -116,6 +116,83 @@ def test_full_fts_results_expand_only_the_first_hit_and_skip_rerank_rejections(
         )
         assert reranked.reranked and reranked.rerank_kept_count == 2
         assert positions(reranked) == [*expected_hits, (guide.id, 2)]
+
+    asyncio.run(run())
+
+
+def test_child_hits_map_to_one_full_parent_and_expand_only_parents(make_settings) -> None:
+    settings = make_settings(with_rerank=True)
+    db = Database(settings.db_path)
+    db.init_schema()
+    llm = FakeLLMClient()
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO knowledge_bases (id, name, created_at, updated_at) "
+            "VALUES ('kb-1', '手册', '2026-01-01', '2026-01-01')"
+        )
+
+    async def run() -> None:
+        first = "error_code " * 6 + "加班 " + "alpha " * 35
+        second = "error_code " + "beta " * 51
+        source = f"# Before\n\nPrepare\n\n# Main\n\n{first}\n\n{second}\n\n# After\n\nVerify"
+        doc = await ingest_file(
+            db,
+            settings,
+            llm,
+            kb_id="kb-1",
+            filename="guide.md",
+            content=source.encode(),
+        )
+        before, parent, after = services.get_document_chunks(db, doc_id=doc.id)
+        assert parent.has_embedding
+        assert parent.text == f"{first.strip()}\n\n{second.strip()}"
+        assert doc.chunk_count == 3
+        (embedded_inputs,) = llm.embed_calls
+        assert len(embedded_inputs) == 4
+        assert f"Main\n\n{parent.text}" not in embedded_inputs
+
+        search = {"kb_ids": ["kb-1"], "query": "error_code"}
+        raw = await services.search_knowledge_base(
+            db, settings, llm, **search, map_to_parent=False, expand_adjacent=True
+        )
+        assert len(raw.candidates) == 2
+        assert {hit.text for hit in raw.candidates} == {first.strip(), second.strip()}
+        assert all(hit.chunk_id != parent.id for hit in raw.candidates)
+        assert services.get_chunk_context(db, chunk_id=raw.candidates[0].chunk_id) == (
+            services.get_chunk_context(db, chunk_id=parent.id)
+        )
+
+        result = await search_chunks(db, settings, llm, **search, expand_adjacent=False)
+        (hit,) = result.candidates
+        assert (hit.chunk_id, hit.text, hit.locator) == (parent.id, parent.text, parent.locator)
+        assert hit.vector_score == max(child.vector_score for child in raw.candidates)
+        assert hit.keyword_score == max(child.keyword_score for child in raw.candidates)
+        assert hit.fusion_score == max(child.fusion_score for child in raw.candidates)
+
+        result = await search_chunks(
+            db, settings, llm, **search, reranker=FakeReranker((0.1, 0.9)), top_k=1
+        )
+        assert result.rerank_input_count == 2
+        assert result.rerank_kept_count == 1
+        assert [hit.chunk_id for hit in result.candidates] == [parent.id, before.id, after.id]
+        assert result.candidates[0].rerank_score == 0.9
+
+        rebuilt = await reindex_document(db, settings, llm, doc_id=doc.id)
+        assert rebuilt.chunk_count == doc.chunk_count
+        with db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.chunk_role, c.parent_id, c.embedding IS NOT NULL AS embedded,
+                       f.chunk_id AS indexed
+                FROM chunks AS c LEFT JOIN chunks_fts AS f ON c.id = f.chunk_id
+                WHERE c.doc_id = ?
+                """,
+                (doc.id,),
+            ).fetchall()
+        assert len(rows) == 7
+        for role, parent_id, embedded, indexed in rows:
+            is_child = role == "child"
+            assert (parent_id is not None, bool(embedded), indexed is not None) == (is_child,) * 3
 
     asyncio.run(run())
 

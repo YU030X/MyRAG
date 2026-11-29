@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
 
 from myrag.parsers import ParsedBlock, ParsedDocument
 
 DEFAULT_TARGET_CHARS = 800
 DEFAULT_OVERLAP_CHARS = 120
 DEFAULT_MAX_CHARS = 1200
+DEFAULT_CHILD_TARGET_CHARS = 300
+DEFAULT_CHILD_MAX_CHARS = 360
+DEFAULT_CHILD_OVERLAP_CHARS = 50
 
 
 @dataclass(frozen=True)
@@ -16,6 +19,9 @@ class ChunkData:
     text: str
     heading_path: tuple[str, ...]
     locator: dict[str, Any]
+    chunk_role: Literal["parent", "child"] = "parent"
+    parent_index: int | None = None
+    _blocks: tuple[ParsedBlock, ...] = field(default=(), repr=False, compare=False)
 
 
 def _split_long_text(text: str, max_chars: int, overlap_chars: int) -> list[str]:
@@ -44,6 +50,34 @@ def _split_long_text(text: str, max_chars: int, overlap_chars: int) -> list[str]
         if end >= length:
             break
         start = max(start + 1, end - overlap_chars)
+    return parts
+
+
+def _split_table(block: ParsedBlock, max_chars: int) -> list[ParsedBlock]:
+    header, divider, *rows = block.text.split("\n")
+    prefix = f"{header}\n{divider}"
+    parts: list[ParsedBlock] = []
+    text = prefix
+    start = 0
+    first_row = block.end_line - len(rows) + 1 if block.end_line is not None else None
+
+    def append_part(end: int) -> None:
+        start_line = first_row + start if parts and first_row is not None else block.start_line
+        parts.append(
+            replace(
+                block,
+                text=text,
+                start_line=start_line,
+                end_line=first_row + end - 1 if first_row is not None else None,
+            )
+        )
+
+    for line, row in enumerate(rows):
+        if line > start and len(text) + 1 + len(row) > max_chars:
+            append_part(line)
+            start, text = line, prefix
+        text += f"\n{row}"
+    append_part(len(rows))
     return parts
 
 
@@ -95,51 +129,40 @@ def chunk_document(
 
     chunks: list[ChunkData] = []
     buf_blocks: list[ParsedBlock] = []
-    buf_texts: list[str] = []
     buf_len = 0
+    has_new_blocks = False
     current_heading: tuple[str, ...] | None = None
     current_page: int | None = None
 
     def flush(*, carry_overlap: bool) -> None:
-        nonlocal buf_blocks, buf_texts, buf_len
-        if not buf_blocks:
-            return
-        combined = "\n\n".join(buf_texts).strip()
-        if combined:
-            locator = _build_locator(
-                doc.source_type,
-                buf_blocks,
-                current_heading or (),
-                doc.source_url,
-            )
+        nonlocal buf_blocks, buf_len, has_new_blocks
+        if has_new_blocks:
             chunks.append(
                 ChunkData(
                     chunk_index=len(chunks),
-                    text=combined,
+                    text="\n\n".join(block.text for block in buf_blocks),
                     heading_path=current_heading or (),
-                    locator=locator,
+                    locator=_build_locator(
+                        doc.source_type, buf_blocks, current_heading or (), doc.source_url
+                    ),
+                    _blocks=tuple(buf_blocks),
                 )
             )
-        if carry_overlap and overlap_chars > 0 and buf_blocks:
-            last_block = buf_blocks[-1]
-            last_text = buf_texts[-1]
-            if len(last_text) <= overlap_chars:
-                buf_blocks = [last_block]
-                buf_texts = [last_text]
-                buf_len = len(last_text)
-                return
-        buf_blocks = []
-        buf_texts = []
-        buf_len = 0
+        last_block = buf_blocks[-1] if buf_blocks else None
+        if carry_overlap and last_block and len(last_block.text) <= overlap_chars:
+            buf_blocks = [last_block]
+            buf_len = len(last_block.text)
+        else:
+            buf_blocks = []
+            buf_len = 0
+        has_new_blocks = False
 
     for block in doc.blocks:
         # 标题路径变化或 PDF 跨页时先落盘当前 chunk（PDF 绝不跨页重叠）
         if buf_blocks:
             page_changed = doc.source_type == "pdf" and block.page != current_page
             heading_changed = block.heading_path != current_heading
-            if page_changed:
-                flush(carry_overlap=False)
-            elif heading_changed:
+            if page_changed or heading_changed:
                 flush(carry_overlap=False)
 
         current_heading = block.heading_path
@@ -147,29 +170,63 @@ def chunk_document(
 
         if len(block.text) > max_chars:
             flush(carry_overlap=False)
-            for piece in _split_long_text(block.text, max_chars, overlap_chars):
-                chunks.append(
-                    ChunkData(
-                        chunk_index=len(chunks),
-                        text=piece,
-                        heading_path=block.heading_path,
-                        locator=_build_locator(
-                            doc.source_type,
-                            [block],
-                            block.heading_path,
-                            doc.source_url,
-                        ),
-                    )
-                )
+            if block.kind == "code_block":
+                pieces = [block]
+            elif block.kind == "table":
+                pieces = _split_table(block, max_chars)
+            else:
+                pieces = [
+                    replace(block, text=text)
+                    for text in _split_long_text(block.text, max_chars, overlap_chars)
+                ]
+            for piece in pieces:
+                buf_blocks = [piece]
+                has_new_blocks = True
+                flush(carry_overlap=False)
             continue
 
-        projected = buf_len + (2 if buf_texts else 0) + len(block.text)
-        if buf_blocks and projected > target_chars:
+        projected = buf_len + 2 + len(block.text)
+        if buf_blocks and projected > min(target_chars, max_chars):
             flush(carry_overlap=doc.source_type != "pdf")
+            if buf_blocks and buf_len + 2 + len(block.text) > max_chars:
+                flush(carry_overlap=False)
 
         buf_blocks.append(block)
-        buf_texts.append(block.text)
-        buf_len += (2 if len(buf_texts) > 1 else 0) + len(block.text)
+        buf_len += (2 if len(buf_blocks) > 1 else 0) + len(block.text)
+        has_new_blocks = True
 
     flush(carry_overlap=False)
     return chunks
+
+
+def build_child_chunks(
+    parents: list[ChunkData],
+    *,
+    child_target_chars: int = DEFAULT_CHILD_TARGET_CHARS,
+    child_max_chars: int = DEFAULT_CHILD_MAX_CHARS,
+    child_overlap_chars: int = DEFAULT_CHILD_OVERLAP_CHARS,
+) -> list[ChunkData]:
+    """按父块保存的结构切分，子块在文档内连续编号。"""
+    children: list[ChunkData] = []
+    for parent in parents:
+        if len(parent.text) <= child_max_chars:
+            pieces = [parent]
+        else:
+            pieces = chunk_document(
+                ParsedDocument(
+                    parent.locator["type"], parent._blocks, parent.locator.get("sourceUrl")
+                ),
+                target_chars=child_target_chars,
+                max_chars=child_max_chars,
+                overlap_chars=child_overlap_chars,
+            )
+        for piece in pieces:
+            children.append(
+                replace(
+                    piece,
+                    chunk_index=len(children),
+                    chunk_role="child",
+                    parent_index=parent.chunk_index,
+                )
+            )
+    return children

@@ -27,8 +27,11 @@ LEFT JOIN documents AS d ON d.kb_id = kb.id
 
 _CHUNK_SELECT = """
 SELECT id, doc_id, chunk_index, heading_path, text, locator_json,
-       embedding IS NOT NULL AS has_embedding
-FROM chunks
+       embedding IS NOT NULL OR EXISTS (
+           SELECT 1 FROM chunks AS child
+           WHERE child.parent_id = c.id AND child.embedding IS NOT NULL
+       ) AS has_embedding
+FROM chunks AS c
 """
 
 
@@ -121,24 +124,29 @@ def get_document_chunks(db: Database, *, doc_id: str) -> list[ChunkOut]:
         if doc is None:
             raise NotFoundError("文档不存在")
         rows = conn.execute(
-            _CHUNK_SELECT + "WHERE doc_id = ? ORDER BY chunk_index", (doc_id,)
+            _CHUNK_SELECT + "WHERE doc_id = ? AND chunk_role = 'parent' ORDER BY chunk_index",
+            (doc_id,),
         ).fetchall()
     return [_row_to_chunk(row) for row in rows]
 
 
 def get_chunk_context(db: Database, *, chunk_id: str, window: int = 1) -> ChunkContextOut:
-    """返回目标切片和同一文档内按索引排序的相邻切片。"""
+    """返回目标父块及同文档内的相邻父块，传入子块 ID 时先定位其父块。"""
     with db.connect() as conn:
         conn.execute("BEGIN")
-        target = conn.execute(_CHUNK_SELECT + "WHERE id = ?", (chunk_id,)).fetchone()
+        target = conn.execute(
+            _CHUNK_SELECT + "WHERE id = (SELECT COALESCE(parent_id, id) FROM chunks WHERE id = ?)",
+            (chunk_id,),
+        ).fetchone()
         if target is None:
             raise NotFoundError("切片不存在")
         doc_id, index = target["doc_id"], target["chunk_index"]
         document = _get_document(conn, doc_id)
         rows = conn.execute(
             _CHUNK_SELECT
-            + "WHERE doc_id = ? AND chunk_index BETWEEN ? AND ? AND id != ? ORDER BY chunk_index",
-            (doc_id, index - window, index + window, chunk_id),
+            + "WHERE doc_id = ? AND chunk_role = 'parent' "
+            "AND chunk_index BETWEEN ? AND ? AND id != ? ORDER BY chunk_index",
+            (doc_id, index - window, index + window, target["id"]),
         ).fetchall()
     return ChunkContextOut(
         document=document, chunk=_row_to_chunk(target), chunks=[_row_to_chunk(row) for row in rows]
@@ -154,6 +162,7 @@ async def search_knowledge_base(
     query: str,
     top_k: int | None = None,
     expand_adjacent: bool = False,
+    map_to_parent: bool = True,
     reranker: Reranker | None = None,
 ) -> SearchResponse:
     result = await search_chunks(
@@ -164,6 +173,7 @@ async def search_knowledge_base(
         query=query,
         top_k=top_k,
         expand_adjacent=expand_adjacent,
+        map_to_parent=map_to_parent,
         reranker=reranker,
     )
     return SearchResponse(

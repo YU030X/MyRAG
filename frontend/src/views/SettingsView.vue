@@ -318,7 +318,7 @@ async function testRerank(): Promise<void> {
 function presetChipClass(active: boolean): string {
   return active
     ? "border-primary bg-primary text-primary-foreground"
-    : "border-[var(--hairline-strong)] bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground";
+    : "border-transparent bg-[var(--selected-pill)] text-muted-foreground hover:border-[var(--hairline-strong)] hover:text-foreground";
 }
 </script>
 

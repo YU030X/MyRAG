@@ -215,7 +215,7 @@ onMounted(() => {
             <span class="truncate">{{ page.label }}</span>
             <span
               v-if="navItemCount(page.key) !== null"
-              class="ml-auto rounded-full border bg-card px-1.5 font-mono text-[11px] font-normal text-muted-foreground"
+              class="ml-auto rounded-full bg-[var(--selected-pill)] px-1.5 font-mono text-[11px] font-normal text-muted-foreground"
             >
               {{ navItemCount(page.key) }}
             </span>
@@ -310,7 +310,7 @@ onMounted(() => {
           >
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-[11.5px] text-muted-foreground transition-colors hover:border-[var(--hairline-strong)] hover:bg-secondary hover:text-foreground"
+              class="inline-flex items-center gap-1.5 rounded-full border border-transparent bg-[var(--selected-pill)] px-2.5 py-1 text-[11.5px] text-muted-foreground transition-colors hover:border-[var(--hairline-strong)] hover:text-foreground"
               @click="mcpModalOpen = true"
             >
               <span class="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />

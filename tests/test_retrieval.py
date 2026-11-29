@@ -213,13 +213,18 @@ def test_child_hits_map_to_one_full_parent_and_expand_only_parents(make_settings
     asyncio.run(run())
 
 
-def _seed_rerank_documents(http) -> dict:
+def _seed_rerank_documents(http, count: int = 3) -> dict:
     kb_id = http.post("/api/knowledge-bases", json={"name": "部署手册"}).json()["id"]
     for name, body in (
         ("server", "部署流程包含服务器配置。"),
         ("database", "部署流程要求先迁移数据库。"),
         ("frontend", "部署流程包含构建前端资源。"),
-    ):
+        ("verify", "部署流程包含验收步骤。"),
+        ("rollback", "部署流程包含回滚步骤。"),
+        ("monitoring", "部署流程需要配置监控。"),
+        ("notify", "部署流程包含发布通知。"),
+        ("backup", "部署流程要求备份数据。"),
+    )[:count]:
         response = http.post(
             f"/api/knowledge-bases/{kb_id}/documents",
             files={"file": (f"{name}.md", f"# 部署说明\n\n{body}".encode(), "text/markdown")},
@@ -267,27 +272,53 @@ def test_rerank_promotes_candidates_before_limit_and_filters_below_threshold(rer
 
 
 @pytest.mark.parametrize(
-    ("search_mode", "scores", "kept_scores"),
+    ("search_mode", "scores", "kept_scores", "tier", "lead_ratio"),
     [
-        pytest.param("hybrid", (0.032, 0.2, 0.1, 0.01), [0.2, 0.1], id="relative-cutoff"),
-        pytest.param("hybrid", (0.03, 0.014, 0.005, 0.002), [0.03], id="noise-floor"),
-        pytest.param("keyword", (0.2, 0.05, 0.03, 0.01), [], id="keyword-only"),
-        pytest.param("vector", (0.2, 0.05, 0.03, 0.01), [], id="vector-only"),
-        pytest.param("hybrid", (0.12, 0.11, 0.09, 0.08), [], id="flat-scores"),
-        pytest.param("hybrid", (0.12, 0.11, 0.05, 0.01), [], id="above-fourth-but-near-median"),
-        pytest.param("hybrid", (0.029, 0.008, 0.006, 0.003), [], id="below-noise-floor"),
-        pytest.param("hybrid", (0.2, 0.05, 0.01), [], id="too-few-candidates"),
+        pytest.param(
+            "hybrid", (0.032, 0.2, 0.1, 0.01), [0.2, 0.1], 1, 3.0, id="tier-1-relative-cutoff"
+        ),
+        pytest.param(
+            "hybrid", (0.03, 0.014, 0.005, 0.002), [0.03], 1, 3.2, id="tier-1-floor"
+        ),
+        pytest.param(
+            "hybrid", (0.1875, 0.0625, 0.01), [0.1875], 1, 3.0, id="tier-1-three-scores"
+        ),
+        pytest.param("hybrid", (0.06, 0.0), [], None, None, id="two-scores-use-median"),
+        pytest.param("hybrid", (0.03,), [0.03], 1, None, id="tier-1-single-score"),
+        pytest.param("hybrid", (0.02,), [], None, None, id="tier-2-requires-background"),
+        pytest.param("hybrid", (0.02, 0.002, 0.0), [0.02], 2, 10.0, id="tier-2-ratio-boundary"),
+        pytest.param(
+            "hybrid",
+            (0.028, 0.014, 0.013, 0.002, 0.001, 0.0, 0.0),
+            [0.028, 0.014],
+            2,
+            14.0,
+            id="tier-2-relative-cutoff",
+        ),
+        pytest.param("hybrid", (0.01, 0.0, 0.0), [0.01], 2, 10000.0, id="tier-2-zero-baseline"),
+        pytest.param("hybrid", (0.029, 0.008, 0.006, 0.003), [], None, None, id="tier-2-low-ratio"),
+        pytest.param("keyword", (0.02, 0.001, 0.0), [], None, None, id="tier-2-keyword-only"),
+        pytest.param("vector", (0.02, 0.001, 0.0), [], None, None, id="tier-2-vector-only"),
+        pytest.param("keyword", (0.2, 0.05, 0.03, 0.01), [], None, None, id="tier-1-keyword-only"),
+        pytest.param("vector", (0.2, 0.05, 0.03, 0.01), [], None, None, id="tier-1-vector-only"),
+        pytest.param("hybrid", (0.12, 0.11, 0.09, 0.08), [], None, None, id="flat-scores"),
+        pytest.param("hybrid", (0.12, 0.11, 0.05, 0.01), [], None, None, id="near-median"),
+        pytest.param(
+            "hybrid",
+            (0.12, 0.05, 0.048, 0.045, 0.001, 0.0, 0.0, 0.0),
+            [],
+            None,
+            None,
+            id="fourth-score-above-median",
+        ),
+        pytest.param("hybrid", (0.009, 0.00001, 0.0), [], None, None, id="below-tier-2-floor"),
     ],
 )
-def test_rerank_low_score_fallback(rerank_client, search_mode, scores, kept_scores):
+def test_rerank_low_score_fallback(
+    rerank_client, search_mode, scores, kept_scores, tier, lead_ratio
+):
     http, llm, reranker = rerank_client
-    search = _seed_rerank_documents(http)
-    if len(scores) == 4:
-        response = http.post(
-            f"/api/knowledge-bases/{search['kbIds'][0]}/documents",
-            files={"file": ("verify.txt", "部署流程包含验收步骤。".encode(), "text/plain")},
-        )
-        assert response.status_code == 201
+    search = _seed_rerank_documents(http, count=len(scores))
     reranker.scores = scores
 
     result = asyncio.run(
@@ -304,12 +335,14 @@ def test_rerank_low_score_fallback(rerank_client, search_mode, scores, kept_scor
     assert result.reranked
     assert result.rerank_top_score == max(scores)
     assert result.rerank_input_count == len(scores)
-    assert result.rerank_fallback_passed is bool(kept_scores)
+    assert result.rerank_fallback_passed is (tier is not None)
+    assert result.rerank_fallback_tier == tier
+    assert result.rerank_lead_ratio == lead_ratio
     assert result.rerank_kept_count == len(kept_scores)
     assert result.filtered_out_count == len(scores) - len(kept_scores)
     assert [candidate.rerank_score for candidate in result.candidates] == kept_scores
 
-    if kept_scores:
+    if tier is not None:
         conv_id = http.post("/api/conversations", json={"kbIds": search["kbIds"]}).json()["id"]
         response = http.post(
             f"/api/conversations/{conv_id}/messages", json={"question": search["query"]}
@@ -317,13 +350,17 @@ def test_rerank_low_score_fallback(rerank_client, search_mode, scores, kept_scor
         assert response.status_code == 200
         _, _, trace, _ = response.json()["trace"]
         assert trace["status"] == "ok"
-        assert trace["summary"] == f"低分保底放行，保留 {len(kept_scores)} 条"
-        assert trace["detail"] == {
+        assert trace["summary"] == f"低分保底放行（第 {tier} 档），保留 {len(kept_scores)} 条"
+        expected_detail = {
             "inputCount": len(scores),
             "keptCount": len(kept_scores),
             "topScore": max(scores),
             "fallbackPassed": True,
+            "fallbackTier": tier,
         }
+        if lead_ratio is not None:
+            expected_detail["leadRatio"] = lead_ratio
+        assert trace["detail"] == expected_detail
 
 
 def test_rerank_and_embedding_failures_degrade_without_interrupting_chat(rerank_client):

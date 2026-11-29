@@ -124,6 +124,8 @@ class RetrievalOutput:
     rerank_degraded: str | None = None
     rerank_fallback_passed: bool = False
     adjacent_expanded_count: int = 0
+    rerank_fallback_tier: int | None = None
+    rerank_lead_ratio: float | None = None
 
 
 def _placeholders(count: int) -> str:
@@ -202,7 +204,8 @@ async def search_chunks(
         candidates = await asyncio.to_thread(_map_to_parents, db, candidates)
     retrieval_ms = int((perf_counter() - retrieval_start) * 1000)
     reranked = False
-    rerank_fallback_passed = False
+    fallback_tier = None
+    lead_ratio = None
     top_score = None
     rerank_input_count = rerank_kept_count = rerank_ms = 0
     rerank_degraded = None
@@ -225,22 +228,35 @@ async def search_chunks(
         else:
             reranked = True
             top_score = scores[0][1] if scores else None
-            noise_floor = 0.03
-            if top_score is not None and noise_floor <= top_score < threshold and len(scores) >= 4:
-                top_cand = pool[scores[0][0]]
-                if (
-                    top_cand.keyword_score is not None
-                    and top_cand.vector_score is not None
-                    and top_cand.vector_score >= effective_min_vec_score
-                    and top_score >= max(scores[3][1], median(score for _, score in scores)) * 3.0
-                ):
-                    rerank_fallback_passed = True
-                    threshold = max(noise_floor, top_score * 0.5)
-            candidates = [
-                replace(pool[index], rerank_score=score)
-                for index, score in scores
-                if score >= threshold
-            ]
+            cutoff = threshold
+            if top_score is not None and top_score < threshold:
+                cutoff = None
+                if top_score >= 0.01:
+                    top_cand = pool[scores[0][0]]
+                    if (
+                        top_cand.keyword_score is not None
+                        and top_cand.vector_score is not None
+                        and top_cand.vector_score >= effective_min_vec_score
+                    ):
+                        if len(scores) >= 2:
+                            background_score = scores[min(3, len(scores) - 1)][1]
+                            median_score = median(score for _, score in scores)
+                            baseline = max(background_score, median_score, 1e-6)
+                            lead_ratio = top_score / baseline
+                        if top_score >= 0.03:
+                            if lead_ratio is None or lead_ratio >= 3.0:
+                                fallback_tier = 1
+                                cutoff = max(0.03, top_score * 0.5)
+                        elif lead_ratio is not None and lead_ratio >= 10.0:
+                            fallback_tier = 2
+                            cutoff = max(0.01, top_score * 0.5)
+            candidates = []
+            if cutoff is not None:
+                candidates = [
+                    replace(pool[index], rerank_score=score)
+                    for index, score in scores
+                    if score >= cutoff
+                ]
             rerank_kept_count = len(candidates)
             if map_to_parent:
                 excluded_ids = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
@@ -264,8 +280,12 @@ async def search_chunks(
         rerank_ms=rerank_ms,
         embedding_degraded=embedding_degraded,
         rerank_degraded=rerank_degraded,
-        rerank_fallback_passed=rerank_fallback_passed,
+        rerank_fallback_passed=fallback_tier is not None,
         adjacent_expanded_count=adjacent_expanded_count,
+        rerank_fallback_tier=fallback_tier,
+        rerank_lead_ratio=(
+            round(lead_ratio, 1) if fallback_tier is not None and lead_ratio is not None else None
+        ),
     )
 
 

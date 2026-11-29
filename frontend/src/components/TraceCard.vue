@@ -58,6 +58,10 @@ function formatScore(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(3) : String(value ?? "");
 }
 
+function formatLeadRatio(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(1)}x` : "";
+}
+
 const indicatorClass = computed(() => {
   if (props.live) return "bg-foreground animate-pulse";
   if (hasRefused.value) return "bg-red-600 dark:bg-red-400";
@@ -143,6 +147,8 @@ function nodeDotClass(status?: TraceStep["status"]): string {
               · 相邻扩展 +{{ adjacentExpandedCount }} 条</span
             ><span v-if="step.detail.topScore != null">
               · 最高分 {{ formatScore(step.detail.topScore) }}</span
+            ><span v-if="step.detail.leadRatio != null">
+              · 领先 {{ formatLeadRatio(step.detail.leadRatio) }}</span
             >
           </p>
           <p

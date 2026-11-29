@@ -380,13 +380,17 @@ def test_no_evidence_short_circuits_llm(client) -> None:
 @pytest.mark.parametrize("stream", [False, True])
 def test_low_rerank_score_refuses_without_calling_chat(rerank_client, stream: bool) -> None:
     http, fake_llm, reranker = rerank_client
-    reranker.scores = (0.299,)
+    reranker.scores = (0.299, 0.25)
     kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
-    response = http.post(
-        f"/api/knowledge-bases/{kb_id}/documents",
-        files={"file": ("policy.txt", "加班餐补标准为每晚 50 元。".encode(), "text/plain")},
-    )
-    assert response.status_code == 201
+    for filename, content in (
+        ("policy.txt", "加班餐补标准为每晚 50 元。"),
+        ("claim.txt", "加班餐补须在月底前提交申请。"),
+    ):
+        response = http.post(
+            f"/api/knowledge-bases/{kb_id}/documents",
+            files={"file": (filename, content.encode(), "text/plain")},
+        )
+        assert response.status_code == 201
     assert http.put("/api/settings", json={"rerankMinScore": 0.3}).status_code == 200
 
     question = "加班餐补多少？"
@@ -419,7 +423,7 @@ def test_low_rerank_score_refuses_without_calling_chat(rerank_client, stream: bo
     _, retrieval, rerank, generate = msg["trace"]
     assert retrieval["detail"]["selectedCount"] == 0
     assert (rerank["step"], rerank["status"]) == ("rerank", "refused")
-    assert rerank["detail"] == {"inputCount": 1, "keptCount": 0, "topScore": 0.299}
+    assert rerank["detail"] == {"inputCount": 2, "keptCount": 0, "topScore": 0.299}
     assert (generate["step"], generate["status"]) == ("generate", "refused")
     assert generate["durationMs"] == 0
     assert http.get(url).json()[-1] == msg

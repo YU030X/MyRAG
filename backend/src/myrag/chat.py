@@ -189,7 +189,11 @@ def _retrieval_steps(result: RetrievalOutput) -> tuple[TraceStep, TraceStep]:
     if result.rerank_degraded:
         status, summary = "degraded", "重排失败，使用 RRF 排序"
     elif result.rerank_fallback_passed:
-        status, summary = "ok", f"低分保底放行，保留 {result.rerank_kept_count} 条"
+        status = "ok"
+        summary = (
+            f"低分保底放行（第 {result.rerank_fallback_tier} 档），"
+            f"保留 {result.rerank_kept_count} 条"
+        )
     elif result.reranked and not result.rerank_kept_count:
         status, summary = "refused", "重排未达到证据置信度阈值"
     elif result.reranked:
@@ -213,6 +217,9 @@ def _retrieval_steps(result: RetrievalOutput) -> tuple[TraceStep, TraceStep]:
         rerank.detail["degradedReason"] = result.rerank_degraded
     if result.rerank_fallback_passed:
         rerank.detail["fallbackPassed"] = True
+        rerank.detail["fallbackTier"] = result.rerank_fallback_tier
+        if result.rerank_lead_ratio is not None:
+            rerank.detail["leadRatio"] = result.rerank_lead_ratio
     return retrieval, rerank
 
 

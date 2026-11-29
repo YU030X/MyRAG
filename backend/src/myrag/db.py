@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
+from time import sleep
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS knowledge_bases (
@@ -91,6 +92,23 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _retry_busy[T](operation: Callable[[], T]) -> T:
+    try:
+        return operation()
+    except sqlite3.OperationalError as exc:
+        # BUSY_SNAPSHOT 等错误需要重开事务，不能重试单条语句。
+        if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+            raise
+        sleep(0.05)
+        return operation()
+
+
+class _Connection(sqlite3.Connection):
+    def execute(self, sql: str, parameters=(), /) -> sqlite3.Cursor:
+        execute = super().execute
+        return _retry_busy(lambda: execute(sql, parameters))
+
+
 class Database:
     """轻量 SQLite 封装：WAL 模式 + 外键约束 + FTS5 全文表。"""
 
@@ -100,7 +118,7 @@ class Database:
     def init_schema(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
-            conn.executescript(SCHEMA_SQL)
+            _retry_busy(lambda: conn.executescript(SCHEMA_SQL))
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_documents_kb_hash ON documents(kb_id, content_hash)"
@@ -128,14 +146,14 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, check_same_thread=False, factory=_Connection)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA foreign_keys = ON")
             yield conn
-            conn.commit()
+            _retry_busy(conn.commit)
         except Exception:
             conn.rollback()
             raise

@@ -10,6 +10,9 @@
 - **混合检索与优雅降级**：配置 Embedding 模型时自动启用「SQLite FTS5 BM25 + 向量余弦」RRF 融合检索；未配置 Embedding 时自动退化为 FTS5 关键词检索（支持中文 `jieba` 分词 + 保留 `gpt-4`、`error_code` 等复合技术标识）。
 - **通用 OpenAI 兼容接口 + 网页实时设置**：Chat 与 Embedding 均支持自定义 `base_url` / `api_key` / `model`，兼容 DeepSeek、OpenAI、硅基流动、Ollama 等服务；可在网页端「模型设置」页直接修改、测试连接并热更新生效，持久化保存于 SQLite。
 - **实时流式问答与可点击引用**：SSE 逐 token 流式输出回答，句末 `[n]` 内联引用可点击展开原文片段与来源定位。
+- **Reranker 与白盒 Trace**：可接入 HTTP Reranker 二次排序，问答会按置信度判断证据是否充足。对话中可展开 Query 改写、召回、精排与降级详情。
+- **检索实验台**：可实时调整检索模式和阈值，对比 BM25、向量、RRF 与 Rerank 得分。
+- **按知识库缓存向量**：在 Web 进程内复用向量快照，降低重复检索的磁盘读取开销。
 
 ## 快速开始
 
@@ -57,6 +60,27 @@ uv run python -m myrag
 
 浏览器打开 <http://127.0.0.1:8000> 即可使用（接口文档位于 <http://127.0.0.1:8000/docs>）。
 
+## MCP Server 接入
+
+提供四个只读工具 `list_knowledge_bases`、`list_documents`、`search_knowledge_base`、`get_chunk_context`，以及文档资源模板 `myrag://kb/{kb_id}/doc/{doc_id}`。
+
+**stdio** 客户端在项目根目录运行以下命令。服务启动时读取 `.env` 和同一数据目录的 SQLite 设置，数据库中的配置优先。
+
+```powershell
+uv run python -m myrag.mcp_server
+```
+
+**Streamable HTTP** 客户端在 Web 服务启动后，将 MCP 服务 URL 设为 `http://127.0.0.1:8000/mcp`。网页保存的模型设置会立即用于后续 MCP 请求。
+
+## 离线评测与压测
+
+评测脚本使用内置语料，对比关键词、混合检索和混合检索加 Rerank，并输出 Recall@3、Recall@5、MRR 和 P50 耗时。压测脚本使用一万条合成切片测量向量缓存表现。
+
+```powershell
+uv run python eval/run_eval.py
+uv run python eval/bench_vector_cache.py
+```
+
 ## 开发模式
 
 后端热重载与前端独立开发服务器（自动将 `/api` 代理到后端 `8000` 端口）：
@@ -73,6 +97,6 @@ npm run dev
 ## 测试与检查
 
 ```powershell
-uv run ruff check backend tests
+uv run ruff check backend tests eval
 uv run pytest -q
 ```

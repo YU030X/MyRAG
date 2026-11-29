@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.routing import Route
 
 from myrag import services
 from myrag.chat import ask, ask_stream
@@ -36,6 +37,7 @@ from myrag.llm import (
     OpenAICompatibleReranker,
     Reranker,
 )
+from myrag.mcp_server import create_mcp_server
 from myrag.models import (
     AskRequest,
     ChunkOut,
@@ -62,6 +64,7 @@ from myrag.models import (
 )
 from myrag.parsers import ParseError
 from myrag.retrieval import VectorIndexCache
+from myrag.runtime import ModelRuntime, open_model_runtime
 from myrag.tasks import TaskManager
 
 
@@ -132,45 +135,34 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        cfg.ensure_dirs()
-        db.init_schema()
-        active_cfg = cfg.apply_overrides(db.load_settings_overrides())
-        owned_client = llm_client is None
-        client: LLMClient = llm_client or OpenAICompatibleClient(
-            llm_base_url=active_cfg.llm_base_url,
-            llm_api_key=active_cfg.llm_api_key,
-            llm_model=active_cfg.llm_model,
-            embedding_base_url=active_cfg.effective_embedding_base_url,
-            embedding_api_key=active_cfg.effective_embedding_api_key,
-            embedding_model=active_cfg.embedding_model,
-        )
-        owns_reranker = reranker is None
-        active_reranker = reranker if reranker is not None else OpenAICompatibleReranker(
-            base_url=active_cfg.effective_rerank_base_url,
-            api_key=active_cfg.effective_rerank_api_key,
-            model=active_cfg.rerank_model,
-        )
-        app.state.settings = active_cfg
-        app.state.db = db
-        app.state.llm_client = client
-        app.state.owns_llm_client = owned_client
-        app.state.reranker = active_reranker
-        app.state.owns_reranker = owns_reranker
-        app.state.index_lock = asyncio.Lock()
-        tasks = TaskManager(db, app.state.vector_cache, indexing)
-        app.state.tasks = tasks
-        tasks.start()
-        try:
-            yield
-        finally:
-            await tasks.stop()
-            if owns_reranker:
-                await active_reranker.aclose()
-            if owned_client:
-                await client.aclose()
+        async with (
+            open_model_runtime(cfg, db, llm_client, reranker) as runtime,
+            mcp_server.session_manager.run(),
+        ):
+            app.state.settings = runtime.settings
+            app.state.db = db
+            app.state.llm_client = runtime.llm_client
+            app.state.owns_llm_client = llm_client is None
+            app.state.reranker = runtime.reranker
+            app.state.owns_reranker = reranker is None
+            app.state.index_lock = asyncio.Lock()
+            tasks = TaskManager(db, app.state.vector_cache, indexing)
+            app.state.tasks = tasks
+            tasks.start()
+            try:
+                yield
+            finally:
+                await tasks.stop()
 
     app = FastAPI(title="MyRAG 个人知识库", version="0.1.0", lifespan=lifespan)
     app.state.vector_cache = VectorIndexCache()
+
+    def current_model_runtime() -> ModelRuntime:
+        return ModelRuntime(app.state.settings, app.state.llm_client, app.state.reranker)
+
+    mcp_server = create_mcp_server(db, current_model_runtime, app.state.vector_cache)
+    # Mount 会匹配 /mcp/ 下的子路径，这里直接委派精确路径以保留 /mcp。
+    app.router.routes.append(Route("/mcp", mcp_server.streamable_http_app(), name="mcp"))
 
     @app.exception_handler(NotFoundError)
     async def handle_not_found(_req: Request, exc: NotFoundError) -> JSONResponse:
@@ -745,7 +737,7 @@ def create_app(
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_fallback(full_path: str) -> Any:
-        if full_path.startswith("api/"):
+        if full_path.startswith(("api/", "mcp/")):
             raise HTTPException(status_code=404, detail="接口不存在")
         if index_file.is_file():
             return FileResponse(index_file)

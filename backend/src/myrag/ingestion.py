@@ -15,7 +15,7 @@ from myrag.chunker import ChunkData, chunk_document
 from myrag.config import Settings
 from myrag.db import Database, utc_now
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
-from myrag.models import ChunkOut, DocumentOut, KnowledgeBaseReindexOut
+from myrag.models import DocumentOut, KnowledgeBaseReindexOut
 from myrag.parsers import ParseError, parse_file_bytes, parse_html
 from myrag.tokenizer import tokenize_for_index
 
@@ -485,31 +485,3 @@ def delete_knowledge_base(db: Database, settings: Settings, *, kb_id: str) -> No
         for item in kb_dir.iterdir():
             item.unlink(missing_ok=True)
         kb_dir.rmdir()
-
-
-def list_document_chunks(db: Database, *, doc_id: str) -> list[ChunkOut]:
-    with db.connect() as conn:
-        doc = conn.execute("SELECT id FROM documents WHERE id = ?", (doc_id,)).fetchone()
-        if doc is None:
-            raise NotFoundError("文档不存在")
-        rows = conn.execute(
-            """
-            SELECT id, chunk_index, heading_path, text, locator_json,
-                   embedding IS NOT NULL AS has_emb
-            FROM chunks
-            WHERE doc_id = ?
-            ORDER BY chunk_index ASC
-            """,
-            (doc_id,),
-        ).fetchall()
-    return [
-        ChunkOut(
-            id=r["id"],
-            chunk_index=r["chunk_index"],
-            heading_path=json.loads(r["heading_path"]),
-            text=r["text"],
-            locator=json.loads(r["locator_json"]),
-            has_embedding=bool(r["has_emb"]),
-        )
-        for r in rows
-    ]

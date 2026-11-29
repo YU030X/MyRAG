@@ -11,6 +11,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, sta
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from myrag import services
 from myrag.chat import ask, ask_stream
 from myrag.config import Settings, get_settings, mask_secret
 from myrag.db import Database, utc_now
@@ -20,10 +21,8 @@ from myrag.ingestion import (
     delete_knowledge_base,
     ingest_file,
     ingest_url,
-    list_document_chunks,
     reindex_document,
     reindex_knowledge_base,
-    row_to_document,
 )
 from myrag.llm import (
     LLMClient,
@@ -50,30 +49,16 @@ from myrag.models import (
     ModelSettingsUpdate,
     ModelTestRequest,
     ModelTestResponse,
-    SearchCandidateOut,
     SearchRequest,
     SearchResponse,
     StatusResponse,
     WebIngestRequest,
 )
 from myrag.parsers import ParseError
-from myrag.retrieval import search_chunks
 
 
 def _default_frontend_dist() -> Path:
     return Path(__file__).resolve().parents[3] / "frontend" / "dist"
-
-
-def _row_to_kb(row: Any) -> KnowledgeBaseOut:
-    return KnowledgeBaseOut(
-        id=row["id"],
-        name=row["name"],
-        description=row["description"],
-        document_count=row["document_count"],
-        chunk_count=row["chunk_count"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-    )
 
 
 def _row_to_conv(row: Any) -> ConversationOut:
@@ -370,20 +355,7 @@ def create_app(
 
     @app.get("/api/knowledge-bases", response_model=list[KnowledgeBaseOut])
     async def list_kbs(request: Request) -> list[KnowledgeBaseOut]:
-        database: Database = request.app.state.db
-        with database.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT kb.*,
-                       COUNT(DISTINCT d.id) AS document_count,
-                       COALESCE(SUM(d.chunk_count), 0) AS chunk_count
-                FROM knowledge_bases AS kb
-                LEFT JOIN documents AS d ON d.kb_id = kb.id
-                GROUP BY kb.id
-                ORDER BY kb.updated_at DESC
-                """
-            ).fetchall()
-        return [_row_to_kb(r) for r in rows]
+        return services.list_knowledge_bases(request.app.state.db)
 
     @app.post(
         "/api/knowledge-bases",
@@ -412,35 +384,17 @@ def create_app(
             updated_at=now,
         )
 
+    @app.get("/api/knowledge-bases/{kb_id}", response_model=KnowledgeBaseOut)
+    async def get_kb(kb_id: str, request: Request) -> KnowledgeBaseOut:
+        return services.get_knowledge_base(request.app.state.db, kb_id=kb_id)
+
     @app.patch("/api/knowledge-bases/{kb_id}", response_model=KnowledgeBaseOut)
     async def update_kb(
         kb_id: str, body: KnowledgeBaseUpdate, request: Request
     ) -> KnowledgeBaseOut:
-        database: Database = request.app.state.db
-        with database.connect() as conn:
-            row = conn.execute("SELECT * FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
-            if row is None:
-                raise NotFoundError("知识库不存在")
-            name = body.name.strip() if body.name is not None else row["name"]
-            desc = body.description.strip() if body.description is not None else row["description"]
-            now = utc_now()
-            conn.execute(
-                "UPDATE knowledge_bases SET name = ?, description = ?, updated_at = ? WHERE id = ?",
-                (name, desc, now, kb_id),
-            )
-            stats = conn.execute(
-                """
-                SELECT kb.*,
-                       COUNT(DISTINCT d.id) AS document_count,
-                       COALESCE(SUM(d.chunk_count), 0) AS chunk_count
-                FROM knowledge_bases AS kb
-                LEFT JOIN documents AS d ON d.kb_id = kb.id
-                WHERE kb.id = ?
-                GROUP BY kb.id
-                """,
-                (kb_id,),
-            ).fetchone()
-        return _row_to_kb(stats)
+        return services.update_knowledge_base(
+            request.app.state.db, kb_id=kb_id, name=body.name, description=body.description
+        )
 
     @app.delete("/api/knowledge-bases/{kb_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def remove_kb(kb_id: str, request: Request) -> None:
@@ -459,27 +413,7 @@ def create_app(
 
     @app.get("/api/knowledge-bases/{kb_id}/documents", response_model=list[DocumentOut])
     async def list_documents(kb_id: str, request: Request, q: str = "") -> list[DocumentOut]:
-        database: Database = request.app.state.db
-        with database.connect() as conn:
-            kb = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
-            if kb is None:
-                raise NotFoundError("知识库不存在")
-            keyword = q.strip()
-            if keyword:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM documents
-                    WHERE kb_id = ? AND title LIKE ?
-                    ORDER BY updated_at DESC
-                    """,
-                    (kb_id, f"%{keyword}%"),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM documents WHERE kb_id = ? ORDER BY updated_at DESC",
-                    (kb_id,),
-                ).fetchall()
-        return [row_to_document(r) for r in rows]
+        return services.list_documents(request.app.state.db, kb_id=kb_id, q=q)
 
     @app.post(
         "/api/knowledge-bases/{kb_id}/documents",
@@ -522,16 +456,11 @@ def create_app(
 
     @app.get("/api/documents/{doc_id}", response_model=DocumentOut)
     async def get_document(doc_id: str, request: Request) -> DocumentOut:
-        database: Database = request.app.state.db
-        with database.connect() as conn:
-            row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-            if row is None:
-                raise NotFoundError("文档不存在")
-        return row_to_document(row)
+        return services.get_document(request.app.state.db, doc_id=doc_id)
 
     @app.get("/api/documents/{doc_id}/chunks", response_model=list[ChunkOut])
     async def get_document_chunks(doc_id: str, request: Request) -> list[ChunkOut]:
-        return list_document_chunks(request.app.state.db, doc_id=doc_id)
+        return services.get_document_chunks(request.app.state.db, doc_id=doc_id)
 
     @app.get("/api/documents/{doc_id}/file")
     async def download_document_file(doc_id: str, request: Request) -> FileResponse:
@@ -567,37 +496,14 @@ def create_app(
 
     @app.post("/api/search", response_model=SearchResponse)
     async def search(body: SearchRequest, request: Request) -> SearchResponse:
-        result = await search_chunks(
+        return await services.search_knowledge_base(
             request.app.state.db,
             request.app.state.settings,
             request.app.state.llm_client,
             kb_ids=body.kb_ids,
             query=body.query,
             top_k=body.top_k,
-            expand_adjacent=False,
             reranker=request.app.state.reranker,
-        )
-        return SearchResponse(
-            mode=result.mode,
-            candidates=[
-                SearchCandidateOut(
-                    chunk_id=c.chunk_id,
-                    doc_id=c.doc_id,
-                    kb_id=c.kb_id,
-                    document_title=c.document_title,
-                    chunk_index=c.chunk_index,
-                    text=c.text,
-                    locator=c.locator,
-                    vector_score=c.vector_score,
-                    keyword_score=c.keyword_score,
-                    fusion_score=c.fusion_score,
-                    rerank_score=c.rerank_score,
-                )
-                for c in result.candidates
-            ],
-            reranked=result.reranked,
-            rerank_top_score=result.rerank_top_score,
-            degraded_reason=result.degraded_reason,
         )
 
     # --- Conversations & QA --------------------------------------------------

@@ -10,7 +10,7 @@ from myrag.llm import LLMRequestError
 from myrag.retrieval import search_chunks
 from myrag.tokenizer import build_fts5_query, tokenize_for_index
 
-from tests.conftest import FakeLLMClient
+from tests.conftest import FakeLLMClient, FakeReranker
 
 
 def test_tokenizer_preserves_identifiers_and_handles_long_queries() -> None:
@@ -60,6 +60,62 @@ def test_keyword_only_fallback_retrieval(make_settings) -> None:
         assert res.mode == "keyword"
         assert len(res.candidates) == 1
         assert "gpt-4" in res.candidates[0].text
+
+    asyncio.run(run())
+
+
+def test_full_fts_results_expand_only_the_first_hit_and_skip_rerank_rejections(
+    make_settings,
+) -> None:
+    settings = make_settings(with_embedding=False, with_rerank=True)
+    db = Database(settings.db_path)
+    db.init_schema()
+    llm = FakeLLMClient()
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO knowledge_bases (id, name, created_at, updated_at) "
+            "VALUES ('kb-1', '手册', '2026-01-01', '2026-01-01')"
+        )
+
+    async def run() -> None:
+        guide = await ingest_file(
+            db,
+            settings,
+            llm,
+            kb_id="kb-1",
+            filename="guide.md",
+            content=(
+                f"# Before\n\nbeta {'archived ' * 40}\n\n"
+                "# Main\n\nalpha beta\n\n# After\n\ngamma"
+            ).encode(),
+        )
+        other = await ingest_file(
+            db,
+            settings,
+            llm,
+            kb_id="kb-1",
+            filename="other.md",
+            content=b"# Match\n\nalpha\n\n# Neighbor\n\ndelta",
+        )
+        search = {"kb_ids": ["kb-1"], "query": "alpha beta", "top_k": 2}
+
+        def positions(result):
+            return [(chunk.doc_id, chunk.chunk_index) for chunk in result.candidates]
+
+        limited = await search_chunks(db, settings, llm, **search, expand_adjacent=False)
+        assert limited.keyword_hits == 3
+        expected_hits = [(guide.id, 1), (other.id, 0)]
+        assert positions(limited) == expected_hits
+
+        expanded = await search_chunks(db, settings, llm, **search, expand_adjacent=True)
+        assert positions(expanded) == [*expected_hits, (guide.id, 0), (guide.id, 2)]
+
+        reranker = FakeReranker((0.9, 0.8, 0.1))
+        reranked = await search_chunks(
+            db, settings, llm, **search, expand_adjacent=True, reranker=reranker
+        )
+        assert reranked.reranked and reranked.rerank_kept_count == 2
+        assert positions(reranked) == [*expected_hits, (guide.id, 2)]
 
     asyncio.run(run())
 

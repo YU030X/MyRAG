@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import json
+from sqlite3 import Connection, Row
+
+from myrag.config import Settings
+from myrag.db import Database, utc_now
+from myrag.ingestion import NotFoundError, row_to_document
+from myrag.llm import LLMClient, Reranker
+from myrag.models import (
+    ChunkContextOut,
+    ChunkOut,
+    DocumentOut,
+    KnowledgeBaseOut,
+    SearchCandidateOut,
+    SearchResponse,
+)
+from myrag.retrieval import search_chunks
+
+_KNOWLEDGE_BASE_STATS = """
+SELECT kb.*,
+       COUNT(DISTINCT d.id) AS document_count,
+       COALESCE(SUM(d.chunk_count), 0) AS chunk_count
+FROM knowledge_bases AS kb
+LEFT JOIN documents AS d ON d.kb_id = kb.id
+"""
+
+_CHUNK_SELECT = """
+SELECT id, doc_id, chunk_index, heading_path, text, locator_json,
+       embedding IS NOT NULL AS has_embedding
+FROM chunks
+"""
+
+
+def list_knowledge_bases(db: Database) -> list[KnowledgeBaseOut]:
+    with db.connect() as conn:
+        rows = conn.execute(
+            _KNOWLEDGE_BASE_STATS + "GROUP BY kb.id ORDER BY kb.updated_at DESC"
+        ).fetchall()
+    return [KnowledgeBaseOut.model_validate(dict(row)) for row in rows]
+
+
+def _get_knowledge_base(conn: Connection, kb_id: str) -> KnowledgeBaseOut:
+    row = conn.execute(
+        _KNOWLEDGE_BASE_STATS + "WHERE kb.id = ? GROUP BY kb.id", (kb_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFoundError("知识库不存在")
+    return KnowledgeBaseOut.model_validate(dict(row))
+
+
+def get_knowledge_base(db: Database, *, kb_id: str) -> KnowledgeBaseOut:
+    with db.connect() as conn:
+        return _get_knowledge_base(conn, kb_id)
+
+
+def update_knowledge_base(
+    db: Database, *, kb_id: str, name: str | None, description: str | None
+) -> KnowledgeBaseOut:
+    with db.connect() as conn:
+        conn.execute(
+            """
+            UPDATE knowledge_bases
+            SET name = COALESCE(?, name), description = COALESCE(?, description), updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                name.strip() if name is not None else None,
+                description.strip() if description is not None else None,
+                utc_now(),
+                kb_id,
+            ),
+        )
+        return _get_knowledge_base(conn, kb_id)
+
+
+def list_documents(db: Database, *, kb_id: str, q: str = "") -> list[DocumentOut]:
+    with db.connect() as conn:
+        kb = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
+        if kb is None:
+            raise NotFoundError("知识库不存在")
+        keyword = q.strip()
+        if keyword:
+            rows = conn.execute(
+                "SELECT * FROM documents WHERE kb_id = ? AND title LIKE ? ORDER BY updated_at DESC",
+                (kb_id, f"%{keyword}%"),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM documents WHERE kb_id = ? ORDER BY updated_at DESC", (kb_id,)
+            ).fetchall()
+    return [row_to_document(row) for row in rows]
+
+
+def _get_document(conn: Connection, doc_id: str) -> DocumentOut:
+    row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if row is None:
+        raise NotFoundError("文档不存在")
+    return row_to_document(row)
+
+
+def get_document(db: Database, *, doc_id: str) -> DocumentOut:
+    with db.connect() as conn:
+        return _get_document(conn, doc_id)
+
+
+def _row_to_chunk(row: Row) -> ChunkOut:
+    return ChunkOut(
+        id=row["id"],
+        chunk_index=row["chunk_index"],
+        heading_path=json.loads(row["heading_path"]),
+        text=row["text"],
+        locator=json.loads(row["locator_json"]),
+        has_embedding=bool(row["has_embedding"]),
+    )
+
+
+def get_document_chunks(db: Database, *, doc_id: str) -> list[ChunkOut]:
+    with db.connect() as conn:
+        doc = conn.execute("SELECT id FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if doc is None:
+            raise NotFoundError("文档不存在")
+        rows = conn.execute(
+            _CHUNK_SELECT + "WHERE doc_id = ? ORDER BY chunk_index", (doc_id,)
+        ).fetchall()
+    return [_row_to_chunk(row) for row in rows]
+
+
+def get_chunk_context(db: Database, *, chunk_id: str, window: int = 1) -> ChunkContextOut:
+    """返回目标切片和同一文档内按索引排序的相邻切片。"""
+    with db.connect() as conn:
+        conn.execute("BEGIN")
+        target = conn.execute(_CHUNK_SELECT + "WHERE id = ?", (chunk_id,)).fetchone()
+        if target is None:
+            raise NotFoundError("切片不存在")
+        doc_id, index = target["doc_id"], target["chunk_index"]
+        document = _get_document(conn, doc_id)
+        rows = conn.execute(
+            _CHUNK_SELECT
+            + "WHERE doc_id = ? AND chunk_index BETWEEN ? AND ? AND id != ? ORDER BY chunk_index",
+            (doc_id, index - window, index + window, chunk_id),
+        ).fetchall()
+    return ChunkContextOut(
+        document=document, chunk=_row_to_chunk(target), chunks=[_row_to_chunk(row) for row in rows]
+    )
+
+
+async def search_knowledge_base(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    kb_ids: list[str],
+    query: str,
+    top_k: int | None = None,
+    expand_adjacent: bool = False,
+    reranker: Reranker | None = None,
+) -> SearchResponse:
+    result = await search_chunks(
+        db,
+        settings,
+        llm_client,
+        kb_ids=kb_ids,
+        query=query,
+        top_k=top_k,
+        expand_adjacent=expand_adjacent,
+        reranker=reranker,
+    )
+    return SearchResponse(
+        mode=result.mode,
+        candidates=[
+            SearchCandidateOut.model_validate(chunk, from_attributes=True)
+            for chunk in result.candidates
+        ],
+        reranked=result.reranked,
+        rerank_top_score=result.rerank_top_score,
+        degraded_reason=result.degraded_reason,
+    )

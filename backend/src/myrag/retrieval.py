@@ -313,13 +313,16 @@ def _select_candidates(
         if len(selected) >= limit:
             break
 
-    # 命中稀疏时补相邻上下文，跳过已被重排淘汰的切片。
-    if not expand_adjacent or not selected or len(selected) >= limit:
+    if not expand_adjacent or not selected:
         return selected
 
+    # 满额时只补首位命中的紧邻上下文。
+    at_limit = len(selected) >= limit
+    seeds = selected[:1] if at_limit else list(selected)
+    expanded_limit = limit + 2 if at_limit else limit
     seen_ids = excluded_ids | {c.chunk_id for c in selected}
     with db.connect() as conn:
-        for seed in list(selected):
+        for seed in seeds:
             adj_rows = conn.execute(
                 """
                 SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
@@ -337,7 +340,7 @@ def _select_candidates(
                     continue
                 seen_ids.add(row["id"])
                 selected.append(_row_to_chunk(row, seed.fusion_score * 0.5))
-                if len(selected) >= limit:
+                if len(selected) >= expanded_limit:
                     return selected
 
     return selected

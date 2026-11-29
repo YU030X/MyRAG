@@ -13,10 +13,14 @@ from myrag.ingestion import NotFoundError
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.models import CitationItem, MessageOut, TraceStep
 from myrag.retrieval import RetrievalOutput, RetrievedChunk, search_chunks
+from myrag.tokenizer import extract_tokens
 
 INSUFFICIENT_TAG = "[[INSUFFICIENT_EVIDENCE]]"
 DEFAULT_REFUSAL_TEXT = "当前知识库中没有找到足够证据回答这个问题。"
 _CITATION_RE = re.compile(r"\[(\d{1,3})\]")
+_SENTENCE_RE = re.compile(
+    r"(?:(?<=\w)\.(?=\w)|[^。！？.!?\r\n])+[。！？.!?]*(?:[ \t]*\[\d{1,3}\])*"
+)
 
 SYSTEM_PROMPT = """你是一个个人知识库问答助手。请严格遵循以下规则作答：
 1. 只能根据下方 <evidence> 中的编号资料回答问题，不要使用资料之外的猜测。
@@ -173,23 +177,39 @@ def _extract_citations(
 ) -> list[CitationItem]:
     seen_indices: set[int] = set()
     citations: list[CitationItem] = []
-    for match in _CITATION_RE.finditer(answer_text):
-        idx = int(match.group(1))
-        if idx < 1 or idx > len(candidates) or idx in seen_indices:
+    for answer_sentence in _SENTENCE_RE.findall(answer_text):
+        indices = _CITATION_RE.findall(answer_sentence)
+        if not indices:
             continue
-        seen_indices.add(idx)
-        cand = candidates[idx - 1]
-        citations.append(
-            CitationItem(
-                citation_id=str(uuid.uuid4()),
-                display_label=str(idx),
-                doc_id=cand.doc_id,
-                document_title=cand.document_title,
-                chunk_id=cand.chunk_id,
-                locator=cand.locator,
-                quote=cand.text[:600],
-            )
+        answer_tokens = set(
+            extract_tokens(_CITATION_RE.sub("", answer_sentence), filter_stopwords=True)
         )
+        for label in indices:
+            idx = int(label)
+            if idx < 1 or idx > len(candidates) or idx in seen_indices:
+                continue
+            seen_indices.add(idx)
+            cand = candidates[idx - 1]
+            highlight = None
+            best_overlap = 0
+            for sentence in _SENTENCE_RE.findall(cand.text):
+                tokens = set(extract_tokens(sentence, filter_stopwords=True))
+                overlap = len(answer_tokens & tokens)
+                if overlap > best_overlap:
+                    highlight = sentence.strip()
+                    best_overlap = overlap
+            citations.append(
+                CitationItem(
+                    citation_id=str(uuid.uuid4()),
+                    display_label=str(idx),
+                    doc_id=cand.doc_id,
+                    document_title=cand.document_title,
+                    chunk_id=cand.chunk_id,
+                    locator=cand.locator,
+                    quote=cand.text,
+                    highlight=highlight,
+                )
+            )
     return citations
 
 

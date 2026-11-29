@@ -80,6 +80,12 @@ class ChunkOut(ApiModel):
     has_embedding: bool
 
 
+class ChunkContextOut(ApiModel):
+    document: DocumentOut
+    chunk: ChunkOut
+    chunks: list[ChunkOut]
+
+
 class SearchRequest(ApiModel):
     kb_ids: list[str] = Field(min_length=1)
     query: str = Field(min_length=1, max_length=4000)
@@ -135,6 +141,7 @@ class CitationItem(ApiModel):
     chunk_id: str
     locator: dict[str, Any]
     quote: str
+    highlight: str | None = None
 
 
 class TraceStep(ApiModel):

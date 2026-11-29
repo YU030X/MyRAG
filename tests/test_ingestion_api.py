@@ -43,6 +43,10 @@ def test_kb_and_document_lifecycle(client) -> None:
     assert docx_res.status_code == 201
     assert docx_res.json()["sourceType"] == "docx"
 
+    kb_res = http.get(f"/api/knowledge-bases/{kb_id}")
+    assert kb_res.status_code == 200
+    assert kb_res.json()["documentCount"] == kb_res.json()["chunkCount"] == 2
+
     # 查看切片与下载原文件
     chunks_res = http.get(f"/api/documents/{md_doc['id']}/chunks")
     assert chunks_res.status_code == 200
@@ -69,6 +73,7 @@ def test_kb_and_document_lifecycle(client) -> None:
 
     del_kb = http.delete(f"/api/knowledge-bases/{kb_id}")
     assert del_kb.status_code == 204
+    assert http.get(f"/api/knowledge-bases/{kb_id}").status_code == 404
     assert http.get(f"/api/knowledge-bases/{kb_id}/documents").status_code == 404
 
 

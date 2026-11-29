@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { XIcon } from "@lucide/vue";
 
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +17,25 @@ const emit = defineEmits<{
 
 const locatorText = computed(() =>
   props.citation ? formatLocatorText(props.citation.locator) : "",
+);
+
+const quoteParts = computed(() => {
+  const { quote, highlight } = props.citation ?? {};
+  if (!quote || !highlight) return null;
+  const start = quote.indexOf(highlight);
+  if (start < 0) return null;
+  return {
+    before: quote.slice(0, start),
+    highlight,
+    after: quote.slice(start + highlight.length),
+  };
+});
+
+const highlightMark = ref<HTMLElement | null>(null);
+watch(
+  [() => props.citation, highlightMark],
+  () => highlightMark.value?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
+  { flush: "post" },
 );
 </script>
 
@@ -58,11 +77,16 @@ const locatorText = computed(() =>
 
     <div class="flex min-w-0 flex-col gap-1.5">
       <p class="text-xs text-muted-foreground">原文节选</p>
-      <mark
-        class="block rounded-md border border-l-[3px] border-l-primary bg-secondary p-3 text-sm leading-6 break-words whitespace-pre-wrap text-foreground"
+      <div
+        :key="citation.citationId"
+        class="max-h-80 overflow-y-auto rounded-md border border-l-[3px] border-l-primary bg-secondary p-3 text-sm leading-6 break-words whitespace-pre-wrap text-foreground"
       >
-        {{ citation.quote }}
-      </mark>
+        <template v-if="quoteParts">{{ quoteParts.before }}<mark
+          ref="highlightMark"
+          class="rounded-sm bg-amber-200 text-amber-950"
+        >{{ quoteParts.highlight }}</mark>{{ quoteParts.after }}</template>
+        <template v-else>{{ citation.quote }}</template>
+      </div>
     </div>
   </div>
   <p v-else class="text-sm text-muted-foreground">点击回答中的 [1] 编号即可查看来源原文。</p>

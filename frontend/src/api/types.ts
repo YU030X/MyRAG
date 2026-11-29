@@ -99,6 +99,7 @@ export interface CitationItem {
   chunkId: string;
   locator: Record<string, unknown>;
   quote: string;
+  highlight?: string | null;
 }
 
 export interface ConversationItem {

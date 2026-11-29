@@ -110,6 +110,51 @@ def test_chat_json_and_streaming_with_citations(client, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
+    ("cited_sentence", "matches_support"),
+    [
+        ("加班餐补每晚固定发放 50 元 [1]。", True),
+        ("加班餐补每晚固定发放 50 元。 [1]", True),
+        ("火星探测器已经升空 [1]。", False),
+    ],
+)
+def test_chat_highlights_support_after_600_chars_and_keeps_full_quote(
+    client, cited_sentence, matches_support
+):
+    http, fake_llm = client
+    kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
+    support = "加班餐补每晚固定发放 50 元。"
+    text = "设备台账按季度归档。" * 80 + support + "差旅凭证另行保存。"
+    uploaded = http.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={"file": ("policy.txt", text.encode(), "text/plain")},
+    )
+    assert uploaded.status_code == 201
+    assert uploaded.json()["chunkCount"] == 1
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+    messages_url = f"/api/conversations/{conv_id}/messages"
+
+    fake_llm.chat_reply = "设备台账按季度归档。" + cited_sentence + "请查阅制度。"
+    response = http.post(messages_url, json={"question": "加班餐补每晚发放多少？"})
+    assert response.status_code == 200
+    message = response.json()
+    (citation,) = message["citations"]
+    assert len(text) > 800 and text.index(support) > 600
+    assert citation["quote"] == text
+    assert citation["highlight"] == (support if matches_support else None)
+    assert http.get(messages_url).json()[-1]["citations"] == [citation]
+
+    legacy_citation = {key: value for key, value in citation.items() if key != "highlight"}
+    with http.app.state.db.connect() as conn:
+        conn.execute(
+            "UPDATE messages SET citations_json = ? WHERE id = ?",
+            (json.dumps([legacy_citation]), message["id"]),
+        )
+    assert http.get(messages_url).json()[-1]["citations"] == [
+        {**legacy_citation, "highlight": None}
+    ]
+
+
+@pytest.mark.parametrize(
     ("rewrite_reply", "question", "expected_query", "status"),
     [
         (" 加班餐补标准是多少？ ", "那是多少？", "加班餐补标准是多少？", "ok"),

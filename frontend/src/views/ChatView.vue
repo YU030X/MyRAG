@@ -7,7 +7,6 @@ import CitationPanel from "@/components/CitationPanel.vue";
 import TraceCard from "@/components/TraceCard.vue";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { citationIdMap, renderMarkdown } from "@/lib/markdown";
 import { useChatStore } from "@/stores/chat";
 import { useKbStore } from "@/stores/kb";
@@ -170,10 +169,6 @@ function handleMessageClick(event: MouseEvent): void {
   }
 }
 
-function onMobileCitationChange(open: boolean): void {
-  if (!open) chatStore.closeCitation();
-}
-
 function focusInput(): void {
   chatInputRef.value?.focus();
 }
@@ -182,7 +177,7 @@ defineExpose({ focusInput });
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-1 overflow-hidden bg-[var(--chat-bg)]">
+  <div class="relative flex h-full min-h-0 flex-1 overflow-hidden bg-[var(--chat-bg)]">
     <!-- Main chat column -->
     <div class="flex min-w-0 flex-1 flex-col bg-[var(--chat-bg)]">
       <header class="flex h-[52px] shrink-0 items-center border-b bg-[var(--chat-bg)] px-6">
@@ -405,23 +400,13 @@ defineExpose({ focusInput });
       </div>
     </div>
 
-    <!-- Desktop on-demand citation drawer -->
+    <!-- On-demand citation drawer (no global blur/overlay) -->
     <aside
       v-if="activeCitation"
-      class="hidden w-[360px] shrink-0 border-l bg-card lg:flex lg:flex-col"
+      class="absolute inset-y-0 right-0 z-30 flex w-[min(360px,92vw)] shrink-0 flex-col border-l bg-card shadow-lg lg:static lg:z-auto lg:w-[360px] lg:shadow-none"
     >
       <CitationPanel :citation="activeCitation" @close="chatStore.closeCitation" />
     </aside>
-
-    <!-- Mobile citation drawer -->
-    <Sheet :open="activeCitation !== null" @update:open="onMobileCitationChange">
-      <SheetContent side="right" class="w-80 p-0 lg:hidden">
-        <SheetHeader class="sr-only">
-          <SheetTitle>引用原文</SheetTitle>
-        </SheetHeader>
-        <CitationPanel :citation="activeCitation" @close="chatStore.closeCitation" />
-      </SheetContent>
-    </Sheet>
   </div>
 </template>
 

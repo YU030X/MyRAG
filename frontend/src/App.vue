@@ -148,139 +148,175 @@ onMounted(() => {
   <div class="flex h-dvh min-h-0 overflow-hidden bg-background text-foreground">
     <!-- Desktop unified sidebar -->
     <aside
-      class="hidden shrink-0 flex-col border-r bg-card px-3 py-3.5 transition-[width] duration-200 lg:flex"
+      class="hidden shrink-0 flex-col overflow-hidden border-r bg-card px-3 py-3.5 transition-[width] duration-200 ease-out lg:flex"
       :class="collapsed ? 'w-[66px]' : 'w-[244px]'"
     >
-      <div
-        class="flex items-center pb-3.5"
-        :class="collapsed ? 'flex-col justify-center gap-2' : 'justify-between px-1'"
-      >
-        <div class="flex items-center gap-2.5">
+      <!-- Fixed single-row header: Brain logo stays pixel-locked at x=19px, y=14px -->
+      <div class="mb-3 flex h-9 shrink-0 items-center">
+        <button
+          type="button"
+          class="group/brand relative grid h-9 w-[42px] shrink-0 place-items-center rounded-[9px] transition-colors"
+          :class="collapsed ? 'cursor-pointer hover:bg-secondary' : 'cursor-default'"
+          :title="collapsed ? '展开侧栏' : 'MyRAG'"
+          @click="collapsed ? (collapsed = false) : undefined"
+        >
           <span
-            class="grid size-7 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground"
-            aria-hidden="true"
+            class="grid size-7 place-items-center rounded-lg bg-primary text-primary-foreground transition-opacity duration-150"
+            :class="collapsed ? 'group-hover/brand:opacity-0' : ''"
           >
             <BrainIcon class="size-4" />
           </span>
-          <span v-if="!collapsed" class="text-[14.5px] font-semibold tracking-tight">MyRAG</span>
-        </div>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          type="button"
-          :aria-label="collapsed ? '展开侧栏' : '折叠侧栏'"
-          @click="collapsed = !collapsed"
-        >
-          <PanelLeftOpenIcon v-if="collapsed" class="size-4" />
-          <PanelLeftCloseIcon v-else class="size-4" />
-        </Button>
-      </div>
-
-      <nav class="flex flex-col gap-0.5" aria-label="主导航">
-        <button
-          v-for="page in pages"
-          :key="page.key"
-          type="button"
-          class="flex items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-[13.5px] transition-colors"
-          :class="[
-            collapsed ? 'justify-center px-0' : 'text-left',
-            isNavActive(page.key)
-              ? 'bg-[var(--selected-pill)] font-semibold text-foreground'
-              : 'font-medium text-muted-foreground hover:bg-secondary hover:text-foreground',
-          ]"
-          :title="collapsed ? page.label : undefined"
-          @click="selectPage(page.key)"
-        >
-          <component :is="page.icon" class="size-4 shrink-0" />
-          <span v-if="!collapsed">{{ page.label }}</span>
-          <span
-            v-if="!collapsed && navItemCount(page.key) !== null"
-            class="ml-auto rounded-full border bg-card px-1.5 font-mono text-[11px] font-normal text-muted-foreground"
-          >
-            {{ navItemCount(page.key) }}
-          </span>
-        </button>
-      </nav>
-
-      <div v-if="!collapsed" class="my-3 h-px bg-border" />
-
-      <ConversationList
-        v-if="!collapsed"
-        :conversations="conversations"
-        :active-id="activeConversationId"
-        :highlight-active="activePage === 'chat'"
-        @select="onSelectConversation"
-        @create="onStartNewChat"
-        @rename="chatStore.renameConversation"
-        @toggle-pin="chatStore.togglePinConversation"
-        @delete="chatStore.deleteConversation"
-      />
-
-      <div class="mt-auto flex flex-col gap-2 pt-2.5">
-        <button
-          v-if="!collapsed && status"
-          type="button"
-          class="flex flex-col gap-1.5 rounded-[11px] border bg-background px-2.5 py-2 text-left text-[11.5px] transition-colors hover:border-[var(--hairline-strong)] hover:bg-secondary"
-          title="点击进入模型设置"
-          @click="selectPage('settings')"
-        >
-          <div class="flex items-center gap-1.5">
-            <span
-              class="size-1.5 shrink-0 rounded-full"
-              :class="status.llmConfigured ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-600'"
-            />
-            <span class="text-muted-foreground">对话</span>
-            <span class="ml-auto max-w-[120px] truncate font-mono text-foreground/80">
-              {{ status.llmConfigured ? status.llmModel : "未配置" }}
-            </span>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <span
-              class="size-1.5 shrink-0 rounded-full"
-              :class="status.embeddingConfigured ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-muted-foreground'"
-            />
-            <span class="text-muted-foreground">检索</span>
-            <span class="ml-auto text-foreground/80">
-              {{ status.embeddingConfigured ? "混合向量" : "纯关键词" }}
-            </span>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <span
-              class="size-1.5 shrink-0 rounded-full"
-              :class="status.rerankConfigured ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-600'"
-            />
-            <span class="text-muted-foreground">重排</span>
-            <span class="ml-auto max-w-[120px] truncate font-mono text-foreground/80">
-              {{ status.rerankConfigured ? "已开启" : "已关闭" }}
-            </span>
-          </div>
+          <PanelLeftOpenIcon
+            v-if="collapsed"
+            class="absolute size-4 text-foreground opacity-0 transition-opacity duration-150 group-hover/brand:opacity-100"
+          />
         </button>
 
         <div
-          class="flex items-center gap-1.5"
-          :class="collapsed ? 'justify-center' : 'justify-between'"
+          class="flex min-w-0 flex-1 items-center justify-between overflow-hidden pl-1 whitespace-nowrap transition-[opacity,transform] duration-200"
+          :class="collapsed ? 'pointer-events-none -translate-x-1.5 opacity-0' : 'translate-x-0 opacity-100'"
         >
-          <button
-            v-if="!collapsed"
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-[11.5px] text-muted-foreground transition-colors hover:border-[var(--hairline-strong)] hover:bg-secondary hover:text-foreground"
-            @click="mcpModalOpen = true"
-          >
-            <span class="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />
-            <span class="font-mono">MCP · /mcp</span>
-          </button>
-
+          <span class="text-[14.5px] font-semibold tracking-tight">MyRAG</span>
           <Button
             variant="ghost"
             size="icon-sm"
             type="button"
-            aria-label="切换明暗主题"
-            title="切换明暗主题"
-            @click="toggleTheme"
+            aria-label="折叠侧栏"
+            title="折叠侧栏"
+            @click="collapsed = true"
           >
-            <SunIcon v-if="darkMode" class="size-4" />
-            <MoonIcon v-else class="size-4" />
+            <PanelLeftCloseIcon class="size-4" />
           </Button>
+        </div>
+      </div>
+
+      <!-- Fixed left 42px icon slot: icons never shift horizontally or vertically -->
+      <nav class="flex shrink-0 flex-col gap-0.5" aria-label="主导航">
+        <button
+          v-for="page in pages"
+          :key="page.key"
+          type="button"
+          class="flex h-9 w-full items-center overflow-hidden rounded-[9px] text-[13.5px] transition-colors"
+          :class="
+            isNavActive(page.key)
+              ? 'bg-[var(--selected-pill)] font-semibold text-foreground'
+              : 'font-medium text-muted-foreground hover:bg-secondary hover:text-foreground'
+          "
+          :title="collapsed ? page.label : undefined"
+          @click="selectPage(page.key)"
+        >
+          <span class="grid h-9 w-[42px] shrink-0 place-items-center">
+            <component :is="page.icon" class="size-4" />
+          </span>
+          <span
+            class="flex min-w-0 flex-1 items-center overflow-hidden pr-2.5 whitespace-nowrap transition-[opacity,transform] duration-200"
+            :class="collapsed ? 'pointer-events-none -translate-x-1.5 opacity-0' : 'translate-x-0 opacity-100'"
+          >
+            <span class="truncate">{{ page.label }}</span>
+            <span
+              v-if="navItemCount(page.key) !== null"
+              class="ml-auto rounded-full border bg-card px-1.5 font-mono text-[11px] font-normal text-muted-foreground"
+            >
+              {{ navItemCount(page.key) }}
+            </span>
+          </span>
+        </button>
+      </nav>
+
+      <!-- Recent conversations: fixed inner width prevents vertical text wrapping during transition -->
+      <div
+        class="flex min-h-0 flex-1 flex-col overflow-hidden transition-opacity duration-200"
+        :class="collapsed ? 'pointer-events-none opacity-0' : 'opacity-100'"
+      >
+        <div class="my-3 h-px shrink-0 bg-border" />
+        <div class="flex min-h-0 w-[220px] flex-1 flex-col">
+          <ConversationList
+            :conversations="conversations"
+            :active-id="activeConversationId"
+            :highlight-active="activePage === 'chat'"
+            @select="onSelectConversation"
+            @create="onStartNewChat"
+            @rename="chatStore.renameConversation"
+            @toggle-pin="chatStore.togglePinConversation"
+            @delete="chatStore.deleteConversation"
+          />
+        </div>
+      </div>
+
+      <!-- Footer: status card fades cleanly; bottom icon stays locked in left 42px column -->
+      <div class="mt-auto flex shrink-0 flex-col gap-2 pt-2.5">
+        <div
+          v-if="status"
+          class="overflow-hidden transition-opacity duration-200"
+          :class="collapsed ? 'pointer-events-none max-h-0 opacity-0' : 'max-h-32 opacity-100'"
+        >
+          <button
+            type="button"
+            class="flex w-[220px] flex-col gap-1.5 rounded-[11px] border bg-background px-2.5 py-2 text-left text-[11.5px] whitespace-nowrap transition-colors hover:border-[var(--hairline-strong)] hover:bg-secondary"
+            title="点击进入模型设置"
+            @click="selectPage('settings')"
+          >
+            <div class="flex items-center gap-1.5">
+              <span
+                class="size-1.5 shrink-0 rounded-full"
+                :class="status.llmConfigured ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-600'"
+              />
+              <span class="text-muted-foreground">对话</span>
+              <span class="ml-auto max-w-[120px] truncate font-mono text-foreground/80">
+                {{ status.llmConfigured ? status.llmModel : "未配置" }}
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span
+                class="size-1.5 shrink-0 rounded-full"
+                :class="status.embeddingConfigured ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-muted-foreground'"
+              />
+              <span class="text-muted-foreground">检索</span>
+              <span class="ml-auto text-foreground/80">
+                {{ status.embeddingConfigured ? "混合向量" : "纯关键词" }}
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span
+                class="size-1.5 shrink-0 rounded-full"
+                :class="status.rerankConfigured ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-600'"
+              />
+              <span class="text-muted-foreground">重排</span>
+              <span class="ml-auto max-w-[120px] truncate font-mono text-foreground/80">
+                {{ status.rerankConfigured ? "已开启" : "已关闭" }}
+              </span>
+            </div>
+          </button>
+        </div>
+
+        <div class="flex h-8 items-center overflow-hidden">
+          <div class="grid h-8 w-[42px] shrink-0 place-items-center">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              type="button"
+              aria-label="切换明暗主题"
+              title="切换明暗主题"
+              @click="toggleTheme"
+            >
+              <SunIcon v-if="darkMode" class="size-4" />
+              <MoonIcon v-else class="size-4" />
+            </Button>
+          </div>
+
+          <div
+            class="flex min-w-0 flex-1 items-center justify-end overflow-hidden whitespace-nowrap transition-[opacity,transform] duration-200"
+            :class="collapsed ? 'pointer-events-none -translate-x-1.5 opacity-0' : 'translate-x-0 opacity-100'"
+          >
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-[11.5px] text-muted-foreground transition-colors hover:border-[var(--hairline-strong)] hover:bg-secondary hover:text-foreground"
+              @click="mcpModalOpen = true"
+            >
+              <span class="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+              <span class="font-mono">MCP · /mcp</span>
+            </button>
+          </div>
         </div>
       </div>
     </aside>
@@ -388,25 +424,25 @@ onMounted(() => {
 
     <!-- MCP Connection Dialog -->
     <Dialog v-model:open="mcpModalOpen">
-      <DialogContent class="max-w-lg">
+      <DialogContent class="w-[min(560px,calc(100vw-2rem))] max-w-none overflow-hidden">
         <DialogHeader>
           <DialogTitle>MyRAG MCP Server 接入</DialogTitle>
         </DialogHeader>
-        <div class="flex flex-col gap-3 text-xs">
-          <p class="text-muted-foreground">
+        <div class="flex min-w-0 flex-col gap-3 text-xs">
+          <p class="leading-relaxed text-muted-foreground">
             单进程同时提供 Web UI 与标准 MCP 接口，外部客户端（Cursor / Claude Desktop / Codex）可直接检索并溯源本地知识库。
           </p>
-          <div class="space-y-1">
+          <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">Streamable HTTP（随 Web 主进程自动挂载）</div>
-            <pre class="rounded-lg border bg-background p-2.5 font-mono">http://127.0.0.1:8000/mcp</pre>
+            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">http://127.0.0.1:8000/mcp</pre>
           </div>
-          <div class="space-y-1">
+          <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">stdio 本地直连</div>
-            <pre class="rounded-lg border bg-background p-2.5 font-mono">uv run python -m myrag.mcp_server</pre>
+            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">uv run python -m myrag.mcp_server</pre>
           </div>
-          <div class="space-y-1">
+          <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">暴露工具与资源</div>
-            <pre class="overflow-x-auto rounded-lg border bg-background p-2.5 font-mono">Tools: list_knowledge_bases · list_documents · search_knowledge_base · get_chunk_context
+            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words">Tools: list_knowledge_bases · list_documents · search_knowledge_base · get_chunk_context
 Resource: myrag://kb/{kb_id}/doc/{doc_id}</pre>
           </div>
         </div>

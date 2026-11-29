@@ -59,18 +59,27 @@ def get_knowledge_base(db: Database, *, kb_id: str) -> KnowledgeBaseOut:
 
 
 def update_knowledge_base(
-    db: Database, *, kb_id: str, name: str | None, description: str | None
+    db: Database,
+    *,
+    kb_id: str,
+    name: str | None,
+    description: str | None,
+    sync_dir: str | None = None,
+    update_sync_dir: bool = False,
 ) -> KnowledgeBaseOut:
     with db.connect() as conn:
         conn.execute(
             """
             UPDATE knowledge_bases
-            SET name = COALESCE(?, name), description = COALESCE(?, description), updated_at = ?
+            SET name = COALESCE(?, name), description = COALESCE(?, description),
+                sync_dir = CASE WHEN ? THEN ? ELSE sync_dir END, updated_at = ?
             WHERE id = ?
             """,
             (
                 name.strip() if name is not None else None,
                 description.strip() if description is not None else None,
+                update_sync_dir,
+                sync_dir,
                 utc_now(),
                 kb_id,
             ),

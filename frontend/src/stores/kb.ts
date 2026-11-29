@@ -35,8 +35,12 @@ export const useKbStore = defineStore("kb", () => {
     }
   }
 
-  async function createKb(name: string, description: string): Promise<KnowledgeBase> {
-    const created = await api.createKb(name, description);
+  async function createKb(
+    name: string,
+    description: string,
+    syncDir?: string | null,
+  ): Promise<KnowledgeBase> {
+    const created = await api.createKb(name, description, syncDir);
     await loadKbs();
     activeKbId.value = created.id;
     return created;
@@ -44,7 +48,7 @@ export const useKbStore = defineStore("kb", () => {
 
   async function updateKb(
     kbId: string,
-    patch: { name?: string; description?: string },
+    patch: Parameters<typeof api.updateKb>[1],
   ): Promise<void> {
     await api.updateKb(kbId, patch);
     await loadKbs();

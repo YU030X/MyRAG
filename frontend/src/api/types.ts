@@ -64,6 +64,7 @@ export interface KnowledgeBase {
   id: string;
   name: string;
   description: string;
+  syncDir: string | null;
   documentCount: number;
   chunkCount: number;
   createdAt: string;
@@ -76,11 +77,23 @@ export interface DocumentItem {
   title: string;
   sourceType: string;
   sourceUrl: string | null;
+  sourceRelPath: string | null;
   status: "INDEXING" | "READY" | "STALE" | "FAILED";
   errorMessage: string | null;
   chunkCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface FolderSyncResult {
+  kbId: string;
+  syncDir: string;
+  added: number;
+  updated: number;
+  deleted: number;
+  unchanged: number;
+  failed: number;
+  errors: string[];
 }
 
 export interface TaskItem {
@@ -92,7 +105,7 @@ export interface TaskItem {
 
 export interface TaskOut {
   id: string;
-  kind: "batch_upload" | "reindex_kb" | "reindex_stale";
+  kind: "batch_upload" | "reindex_kb" | "reindex_stale" | "sync_folder";
   kbId: string | null;
   status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
   total: number;

@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS knowledge_bases (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    sync_dir TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS documents (
     title TEXT NOT NULL,
     source_type TEXT NOT NULL,
     source_url TEXT,
+    source_rel_path TEXT,
     file_path TEXT,
     content_hash TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -122,6 +124,16 @@ class Database:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_documents_kb_hash ON documents(kb_id, content_hash)"
+            )
+            kb_columns = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_bases)")}
+            if "sync_dir" not in kb_columns:
+                conn.execute("ALTER TABLE knowledge_bases ADD COLUMN sync_dir TEXT")
+            doc_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
+            if "source_rel_path" not in doc_columns:
+                conn.execute("ALTER TABLE documents ADD COLUMN source_rel_path TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_documents_kb_rel_path "
+                "ON documents(kb_id, source_rel_path)"
             )
             columns = conn.execute("PRAGMA table_info(messages)").fetchall()
             if not any(column["name"] == "trace_json" for column in columns):

@@ -2,6 +2,7 @@
 import { storeToRefs } from "pinia";
 import { computed, ref } from "vue";
 import {
+  FolderSyncIcon,
   PencilLineIcon,
   PlusIcon,
   SearchIcon,
@@ -35,6 +36,7 @@ const kbStore = useKbStore();
 const chatStore = useChatStore();
 const docStore = useDocumentsStore();
 const { kbs, loading, error: kbError } = storeToRefs(kbStore);
+const { taskRunning } = storeToRefs(docStore);
 
 const filterText = ref("");
 const draggingKbId = ref("");
@@ -52,6 +54,7 @@ const dialogOpen = ref(false);
 const editingKb = ref<KnowledgeBase | null>(null);
 const formName = ref("");
 const formDescription = ref("");
+const formSyncDir = ref("");
 const formError = ref("");
 const saving = ref(false);
 
@@ -59,6 +62,7 @@ function openCreate(): void {
   editingKb.value = null;
   formName.value = "";
   formDescription.value = "";
+  formSyncDir.value = "";
   formError.value = "";
   dialogOpen.value = true;
 }
@@ -67,6 +71,7 @@ function openEdit(kb: KnowledgeBase): void {
   editingKb.value = kb;
   formName.value = kb.name;
   formDescription.value = kb.description;
+  formSyncDir.value = kb.syncDir ?? "";
   formError.value = "";
   dialogOpen.value = true;
 }
@@ -76,14 +81,16 @@ async function submitForm(): Promise<void> {
   if (!name || saving.value) return;
   saving.value = true;
   formError.value = "";
+  const syncDir = formSyncDir.value.trim() || null;
   try {
     if (editingKb.value) {
       await kbStore.updateKb(editingKb.value.id, {
         name,
         description: formDescription.value.trim(),
+        ...(syncDir === editingKb.value.syncDir ? {} : { syncDir }),
       });
     } else {
-      await kbStore.createKb(name, formDescription.value.trim());
+      await kbStore.createKb(name, formDescription.value.trim(), syncDir);
     }
     dialogOpen.value = false;
   } catch (err) {
@@ -114,6 +121,11 @@ async function confirmDelete(): Promise<void> {
 function goDocuments(kb: KnowledgeBase): void {
   kbStore.selectKb(kb.id);
   emit("openDocuments");
+}
+
+function syncDirectory(kb: KnowledgeBase): void {
+  void docStore.syncKb(kb.id);
+  goDocuments(kb);
 }
 
 async function goChat(kb: KnowledgeBase): Promise<void> {
@@ -225,6 +237,11 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
           {{ kb.description || "暂无说明" }}
         </p>
 
+        <div v-if="kb.syncDir" class="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          <FolderSyncIcon class="size-3.5 shrink-0" />
+          <span class="truncate" :title="kb.syncDir">{{ kb.syncDir }}</span>
+        </div>
+
         <div class="flex flex-wrap gap-1.5">
           <span class="rounded-md bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
             {{ kb.documentCount }} 篇文档
@@ -241,6 +258,18 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
           <Button size="sm" type="button" @click="goChat(kb)">
             开始问答
           </Button>
+          <Button
+            v-if="kb.syncDir"
+            variant="outline"
+            size="sm"
+            type="button"
+            class="col-span-2"
+            :disabled="taskRunning"
+            @click="syncDirectory(kb)"
+          >
+            <FolderSyncIcon class="size-4" />
+            同步目录
+          </Button>
         </div>
       </article>
     </div>
@@ -249,7 +278,7 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{{ editingKb ? "编辑知识库" : "新建知识库" }}</DialogTitle>
-          <DialogDescription>填写知识库名称与简要说明。</DialogDescription>
+          <DialogDescription>填写知识库信息，可选绑定本机文件夹。</DialogDescription>
         </DialogHeader>
         <div class="grid gap-3 py-2">
           <Alert v-if="formError" variant="destructive">
@@ -262,6 +291,13 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
           <div class="grid gap-1.5">
             <Label for="kb-desc">说明（可选）</Label>
             <Textarea id="kb-desc" v-model="formDescription" rows="3" maxlength="500" />
+          </div>
+          <div class="grid gap-1.5">
+            <Label for="kb-sync-dir">本地同步目录（可选）</Label>
+            <Input id="kb-sync-dir" v-model="formSyncDir" maxlength="1000" aria-describedby="kb-sync-dir-help" />
+            <p id="kb-sync-dir-help" class="text-xs text-muted-foreground">
+              留空则不绑定。填写本机文件夹路径后，即可一键增量同步。
+            </p>
           </div>
         </div>
         <DialogFooter>

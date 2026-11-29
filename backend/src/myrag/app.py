@@ -23,14 +23,17 @@ from myrag.db import Database, utc_now
 from myrag.ingestion import (
     DuplicateDocumentError,
     NotFoundError,
+    SyncDirectoryError,
     delete_document,
     delete_knowledge_base,
     ingest_file,
     ingest_url,
     mark_stale_documents,
+    normalize_sync_dir,
     reindex_document,
     reindex_knowledge_base,
     require_knowledge_base,
+    sync_folder,
 )
 from myrag.llm import (
     LLMClient,
@@ -49,6 +52,7 @@ from myrag.models import (
     ConversationOut,
     ConversationUpdate,
     DocumentOut,
+    FolderSyncResultOut,
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
     KnowledgeBaseReindexOut,
@@ -198,6 +202,10 @@ def create_app(
     @app.exception_handler(DuplicateDocumentError)
     async def handle_duplicate(_req: Request, exc: DuplicateDocumentError) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(SyncDirectoryError)
+    async def handle_sync_directory(_req: Request, exc: SyncDirectoryError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @app.exception_handler(ParseError)
     async def handle_parse_error(_req: Request, exc: ParseError) -> JSONResponse:
@@ -430,20 +438,24 @@ def create_app(
     )
     async def create_kb(body: KnowledgeBaseCreate, request: Request) -> KnowledgeBaseOut:
         database: Database = request.app.state.db
+        sync_dir = await asyncio.to_thread(normalize_sync_dir, body.sync_dir)
         kb_id = str(uuid.uuid4())
         now = utc_now()
         with database.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO knowledge_bases (id, name, description, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO knowledge_bases (
+                    id, name, description, sync_dir, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (kb_id, body.name.strip(), body.description.strip(), now, now),
+                (kb_id, body.name.strip(), body.description.strip(), sync_dir, now, now),
             )
         return KnowledgeBaseOut(
             id=kb_id,
             name=body.name.strip(),
             description=body.description.strip(),
+            sync_dir=sync_dir,
             document_count=0,
             chunk_count=0,
             created_at=now,
@@ -458,9 +470,32 @@ def create_app(
     async def update_kb(
         kb_id: str, body: KnowledgeBaseUpdate, request: Request
     ) -> KnowledgeBaseOut:
+        update_sync_dir = "sync_dir" in body.model_fields_set
+        if update_sync_dir:
+            async with indexing():
+                sync_dir = await asyncio.to_thread(normalize_sync_dir, body.sync_dir)
+                return services.update_knowledge_base(
+                    db, kb_id=kb_id, name=body.name, description=body.description,
+                    sync_dir=sync_dir, update_sync_dir=True,
+                )
         return services.update_knowledge_base(
-            request.app.state.db, kb_id=kb_id, name=body.name, description=body.description
+            db, kb_id=kb_id, name=body.name, description=body.description
         )
+
+    @app.post("/api/knowledge-bases/{kb_id}/sync", response_model=FolderSyncResultOut)
+    async def sync_kb(kb_id: str, request: Request) -> FolderSyncResultOut:
+        async with indexing() as (settings, client):
+            return await sync_folder(
+                db, settings, client, kb_id=kb_id, vector_cache=request.app.state.vector_cache
+            )
+
+    @app.post(
+        "/api/knowledge-bases/{kb_id}/sync/async",
+        response_model=TaskOut,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def sync_kb_async(kb_id: str, request: Request) -> TaskOut:
+        return request.app.state.tasks.enqueue_folder_sync(kb_id)
 
     @app.delete("/api/knowledge-bases/{kb_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def remove_kb(kb_id: str, request: Request) -> None:

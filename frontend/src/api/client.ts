@@ -2,6 +2,7 @@ import type {
   ChunkItem,
   ConversationItem,
   DocumentItem,
+  FolderSyncResult,
   KnowledgeBase,
   MessageItem,
   ModelSettings,
@@ -51,12 +52,16 @@ export const api = {
 
   // Knowledge Bases
   listKbs: () => request<KnowledgeBase[]>("/api/knowledge-bases"),
-  createKb: (name: string, description: string) =>
-    request<KnowledgeBase>("/api/knowledge-bases", jsonInit("POST", { name, description })),
-  updateKb: (kbId: string, patch: { name?: string; description?: string }) =>
+  createKb: (name: string, description: string, syncDir?: string | null) =>
+    request<KnowledgeBase>("/api/knowledge-bases", jsonInit("POST", { name, description, syncDir })),
+  updateKb: (kbId: string, patch: Partial<Pick<KnowledgeBase, "name" | "description" | "syncDir">>) =>
     request<KnowledgeBase>(`/api/knowledge-bases/${kbId}`, jsonInit("PATCH", patch)),
   deleteKb: (kbId: string) =>
     request<void>(`/api/knowledge-bases/${kbId}`, { method: "DELETE" }),
+  syncKnowledgeBase: (kbId: string) =>
+    request<FolderSyncResult>(`/api/knowledge-bases/${kbId}/sync`, { method: "POST" }),
+  syncKnowledgeBaseAsync: (kbId: string) =>
+    request<TaskOut>(`/api/knowledge-bases/${kbId}/sync/async`, { method: "POST" }),
 
   // Documents
   listDocuments: (kbId: string, q = "") => {

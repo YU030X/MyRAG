@@ -4,9 +4,13 @@ import asyncio
 import hashlib
 import json
 import re
+import stat
 import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from sqlite3 import Connection, Row
+from typing import Literal
 
 import httpx
 import numpy as np
@@ -15,8 +19,8 @@ from myrag.chunker import ChunkData, build_child_chunks, chunk_document
 from myrag.config import Settings
 from myrag.db import Database, utc_now
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
-from myrag.models import DocumentOut, KnowledgeBaseReindexOut
-from myrag.parsers import ParseError, parse_file_bytes, parse_html
+from myrag.models import DocumentOut, FolderSyncResultOut, KnowledgeBaseReindexOut, TaskItemOut
+from myrag.parsers import FILE_PARSERS, ParseError, parse_file_bytes, parse_html
 from myrag.retrieval import VectorIndexCache
 from myrag.tokenizer import tokenize_for_index
 
@@ -27,6 +31,10 @@ class NotFoundError(Exception):
 
 class DuplicateDocumentError(Exception):
     """知识库内已有相同文件内容。"""
+
+
+class SyncDirectoryError(ValueError):
+    """同步目录配置无效。"""
 
 
 type _EmbeddingResult = tuple[list[bytes | None], int | None, str | None, str | None]
@@ -52,6 +60,7 @@ def row_to_document(row: object) -> DocumentOut:
         title=r["title"],
         source_type=r["source_type"],
         source_url=r["source_url"],
+        source_rel_path=r["source_rel_path"],
         status=r["status"],
         error_message=r["error_message"],
         chunk_count=r["chunk_count"],
@@ -201,7 +210,7 @@ def _prepare_new_document(
     return parsed.source_type, doc_title.strip()[:200], rel_path, chunks
 
 
-def _insert_document(
+def _write_document(
     db: Database,
     *,
     kb_id: str,
@@ -217,50 +226,67 @@ def _insert_document(
     children: list[ChunkData],
     embedding_result: _EmbeddingResult,
     vector_cache: VectorIndexCache | None,
+    source_rel_path: str | None = None,
+    previous: Row | None = None,
 ) -> DocumentOut:
     _, _, _, embed_error = embedding_result
     now = utc_now()
     status = "FAILED" if embed_error else "READY"
 
-    with db.connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO documents (
-                id, kb_id, title, source_type, source_url, file_path,
-                content_hash, status, error_message, chunk_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                doc_id,
-                kb_id,
-                title,
-                source_type,
-                source_url,
-                rel_path,
-                content_hash,
-                status,
-                embed_error,
-                len(parents),
-                now,
-                now,
-            ),
-        )
-        _store_chunks(
-            conn,
-            doc_id=doc_id,
-            kb_id=kb_id,
-            parents=parents,
-            children=children,
-            embedding_result=embedding_result,
-        )
-        conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
-        row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-        assert row is not None
-        file_path = files_dir / rel_path
-        file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path = files_dir / rel_path
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
         file_path.write_bytes(content)
+        with db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO documents (
+                    id, kb_id, title, source_type, source_url, source_rel_path, file_path,
+                    content_hash, status, error_message, chunk_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title, source_type = excluded.source_type,
+                    file_path = excluded.file_path, content_hash = excluded.content_hash,
+                    status = excluded.status, error_message = excluded.error_message,
+                    chunk_count = excluded.chunk_count, updated_at = excluded.updated_at
+                """,
+                (
+                    doc_id,
+                    kb_id,
+                    title,
+                    source_type,
+                    source_url,
+                    source_rel_path,
+                    rel_path,
+                    content_hash,
+                    status,
+                    embed_error,
+                    len(parents),
+                    now,
+                    now,
+                ),
+            )
+            if previous is not None:
+                conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
+                conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            _store_chunks(
+                conn,
+                doc_id=doc_id,
+                kb_id=kb_id,
+                parents=parents,
+                children=children,
+                embedding_result=embedding_result,
+            )
+            conn.execute("UPDATE knowledge_bases SET updated_at = ? WHERE id = ?", (now, kb_id))
+            row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            assert row is not None
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
     if vector_cache is not None:
         vector_cache.invalidate(kb_id)
+    if previous is not None and previous["file_path"]:
+        (files_dir / previous["file_path"]).unlink(missing_ok=True)
     return row_to_document(row)
 
 
@@ -290,7 +316,7 @@ async def _ingest_document(
     children = await asyncio.to_thread(build_child_chunks, parents)
     embedding_result = await _compute_embeddings(children, settings, llm_client)
     return await asyncio.to_thread(
-        _insert_document,
+        _write_document,
         db,
         kb_id=kb_id,
         doc_id=doc_id,
@@ -335,6 +361,228 @@ async def ingest_file(
         filename=filename,
         vector_cache=vector_cache,
     )
+
+
+def normalize_sync_dir(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        path = Path(raw.strip()).expanduser().resolve()
+        if path.is_dir():
+            return str(path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SyncDirectoryError("同步目录不存在或不是有效文件夹") from exc
+    raise SyncDirectoryError("同步目录不存在或不是有效文件夹")
+
+
+def get_sync_root(db: Database, kb_id: str) -> Path:
+    with db.connect() as conn:
+        row = conn.execute("SELECT sync_dir FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
+    if row is None:
+        raise NotFoundError("知识库不存在")
+    sync_dir = normalize_sync_dir(row["sync_dir"])
+    if sync_dir is None:
+        raise SyncDirectoryError("知识库未配置同步目录")
+    return Path(sync_dir)
+
+
+@dataclass(frozen=True)
+class _FolderChange:
+    rel_path: str
+    action: Literal["added", "updated", "deleted", "unchanged", "failed"]
+    row: Row | None = None
+    error: str | None = None
+
+
+def _scan_folder(
+    root: Path, directory: Path, files_dir: Path, ancestors: frozenset[Path]
+) -> Iterator[tuple[str, Path]]:
+    for path in sorted(directory.iterdir()):
+        if path.name.startswith("."):
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root) or resolved.is_relative_to(files_dir):
+            continue
+        if any(part.startswith(".") for part in resolved.relative_to(root).parts):
+            continue
+        try:
+            mode = resolved.stat().st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(mode) and resolved not in ancestors:
+            yield from _scan_folder(root, path, files_dir, ancestors | {resolved})
+        elif stat.S_ISREG(mode) and path.suffix.lower() in FILE_PARSERS:
+            yield path.relative_to(root).as_posix(), resolved
+
+
+def _plan_folder_sync(
+    db: Database, kb_id: str, root: Path, files_dir: Path
+) -> list[_FolderChange]:
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM documents WHERE kb_id = ? AND source_rel_path IS NOT NULL", (kb_id,)
+        )
+        existing = {row["source_rel_path"]: row for row in rows}
+
+    changes: list[_FolderChange] = []
+    for rel_path, path in _scan_folder(root, root, files_dir.resolve(), frozenset({root})):
+        row = existing.pop(rel_path, None)
+        try:
+            with path.open("rb") as source:
+                content_hash = hashlib.file_digest(source, "sha256").hexdigest()
+        except OSError as exc:
+            changes.append(_FolderChange(rel_path, "failed", row, str(exc)))
+            continue
+        if row is None:
+            changes.append(_FolderChange(rel_path, "added"))
+        elif row["content_hash"] == content_hash and row["status"] == "READY":
+            changes.append(_FolderChange(rel_path, "unchanged", row))
+        else:
+            changes.append(_FolderChange(rel_path, "updated", row))
+
+    # 先处理删除和更新，让原内容被移到新路径时可以正常入库。
+    priority = {"deleted": 0, "updated": 1, "added": 2, "unchanged": 3, "failed": 3}
+    changes.extend(_FolderChange(path, "deleted", row) for path, row in existing.items())
+    return sorted(changes, key=lambda change: (priority[change.action], change.rel_path))
+
+
+def _read_sync_file(root: Path, files_dir: Path, rel_path: str) -> bytes:
+    path = (root / rel_path).resolve(strict=True)
+    if (
+        not path.is_relative_to(root)
+        or path.is_relative_to(files_dir.resolve())
+        or any(part.startswith(".") for part in path.relative_to(root).parts)
+    ):
+        raise ParseError("文件已移出同步目录或位于隐藏路径")
+    if not path.is_file():
+        raise ParseError("同步路径已不是文件")
+    return path.read_bytes()
+
+
+async def _sync_file(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    kb_id: str,
+    root: Path,
+    change: _FolderChange,
+    vector_cache: VectorIndexCache,
+) -> DocumentOut:
+    content = await asyncio.to_thread(_read_sync_file, root, settings.files_dir, change.rel_path)
+    content_hash = await asyncio.to_thread(lambda: hashlib.sha256(content).hexdigest())
+    if change.row is None:
+        await asyncio.to_thread(_check_file_hash, db, kb_id, content_hash)
+
+    filename = Path(change.rel_path).name
+    doc_id = change.row["id"] if change.row is not None else str(uuid.uuid4())
+    revision = str(uuid.uuid4()) if change.row is not None else doc_id
+    try:
+        source_type, title, file_path, parents = await asyncio.to_thread(
+            _prepare_new_document,
+            content,
+            kb_id=kb_id,
+            doc_id=revision,
+            filename=filename,
+            source_url=None,
+            title=None,
+        )
+    except ParseError as exc:
+        suffix = Path(filename).suffix.lower()
+        source_type = {"md": "markdown", "html": "web", "htm": "web"}.get(
+            suffix[1:], suffix[1:]
+        )
+        title = Path(filename).stem.strip()[:200]
+        file_path = f"{kb_id}/{revision}_{_sanitize_filename(filename)}"
+        parents, children, embedding_result = [], [], ([], None, None, str(exc))
+    else:
+        children = await asyncio.to_thread(build_child_chunks, parents)
+        embedding_result = await _compute_embeddings(children, settings, llm_client)
+        if embedding_result[3]:
+            parents, children, embedding_result = [], [], ([], None, None, embedding_result[3])
+
+    return await asyncio.to_thread(
+        _write_document,
+        db,
+        files_dir=settings.files_dir,
+        kb_id=kb_id,
+        doc_id=doc_id,
+        source_url=None,
+        source_rel_path=change.rel_path,
+        previous=change.row,
+        title=title,
+        source_type=source_type,
+        rel_path=file_path,
+        content=content,
+        content_hash=content_hash,
+        parents=parents,
+        children=children,
+        embedding_result=embedding_result,
+        vector_cache=vector_cache,
+    )
+
+
+async def sync_folder(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    kb_id: str,
+    vector_cache: VectorIndexCache,
+    on_plan: Callable[[list[TaskItemOut]], None] | None = None,
+    on_item: Callable[[TaskItemOut], None] | None = None,
+) -> FolderSyncResultOut:
+    root = await asyncio.to_thread(get_sync_root, db, kb_id)
+    try:
+        changes = await asyncio.to_thread(_plan_folder_sync, db, kb_id, root, settings.files_dir)
+    except OSError as exc:
+        # 扫描不完整时无法确认哪些文件真的被删除。
+        changes = [_FolderChange(".", "failed", error=str(exc))]
+    items = [
+        TaskItemOut(
+            title=change.rel_path,
+            status="PENDING",
+            doc_id=change.row["id"] if change.row is not None else None,
+        )
+        for change in changes
+    ]
+    if on_plan is not None:
+        on_plan(items)
+
+    counts = dict(added=0, updated=0, deleted=0, unchanged=0, failed=0)
+    errors: list[str] = []
+    for change, item in zip(changes, items, strict=True):
+        item.status = "RUNNING"
+        try:
+            if change.action == "failed":
+                raise OSError(change.error)
+            if change.action == "deleted":
+                assert item.doc_id is not None
+                await asyncio.to_thread(
+                    delete_document, db, settings, doc_id=item.doc_id, vector_cache=vector_cache
+                )
+            elif change.action != "unchanged":
+                document = await _sync_file(
+                    db, settings, llm_client, kb_id, root, change, vector_cache
+                )
+                item.doc_id = document.id
+                if document.status == "FAILED":
+                    raise ParseError(document.error_message)
+        except DuplicateDocumentError as exc:
+            counts["failed"] += 1
+            item.status = "SKIPPED"
+            item.error_message = str(exc)
+        except Exception as exc:
+            counts["failed"] += 1
+            item.status = "FAILED"
+            item.error_message = str(exc)
+        else:
+            counts[change.action] += 1
+            item.status = "SKIPPED" if change.action == "unchanged" else "READY"
+        if item.error_message:
+            errors.append(f"{item.title}: {item.error_message}")
+        if on_item is not None:
+            on_item(item)
+    return FolderSyncResultOut(kb_id=kb_id, sync_dir=str(root), errors=errors, **counts)
 
 
 async def fetch_url_bytes(url: str) -> tuple[bytes, str]:

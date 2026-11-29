@@ -29,17 +29,20 @@ class StatusResponse(ApiModel):
 class KnowledgeBaseCreate(ApiModel):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
+    sync_dir: str | None = Field(default=None, max_length=1000)
 
 
 class KnowledgeBaseUpdate(ApiModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=500)
+    sync_dir: str | None = Field(default=None, max_length=1000)
 
 
 class KnowledgeBaseOut(ApiModel):
     id: str
     name: str
     description: str
+    sync_dir: str | None = None
     document_count: int
     chunk_count: int
     created_at: str
@@ -57,6 +60,7 @@ class DocumentOut(ApiModel):
     title: str
     source_type: str
     source_url: str | None = None
+    source_rel_path: str | None = None
     status: Literal["INDEXING", "READY", "STALE", "FAILED"]
     error_message: str | None = None
     chunk_count: int
@@ -72,6 +76,17 @@ class KnowledgeBaseReindexOut(ApiModel):
     documents: list[DocumentOut]
 
 
+class FolderSyncResultOut(ApiModel):
+    kb_id: str
+    sync_dir: str
+    added: int
+    updated: int
+    deleted: int
+    unchanged: int
+    failed: int
+    errors: list[str] = Field(default_factory=list)
+
+
 class TaskItemOut(ApiModel):
     title: str
     status: Literal["PENDING", "RUNNING", "READY", "SKIPPED", "FAILED"]
@@ -81,7 +96,7 @@ class TaskItemOut(ApiModel):
 
 class TaskOut(ApiModel):
     id: str
-    kind: Literal["batch_upload", "reindex_kb", "reindex_stale"]
+    kind: Literal["batch_upload", "reindex_kb", "reindex_stale", "sync_folder"]
     kb_id: str | None
     status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
     total: int

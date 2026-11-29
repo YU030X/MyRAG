@@ -69,6 +69,10 @@ export const useDocumentsStore = defineStore("documents", () => {
     return runTask(() => api.startReindexTask({ kbId }));
   }
 
+  function syncKb(kbId: string): Promise<void> {
+    return runTask(() => api.syncKnowledgeBaseAsync(kbId));
+  }
+
   async function importWebUrl(kbId: string, url: string, title?: string): Promise<DocumentItem> {
     uploading.value = true;
     error.value = "";
@@ -126,6 +130,7 @@ export const useDocumentsStore = defineStore("documents", () => {
     loadDocuments,
     uploadFiles,
     reindexKb,
+    syncKb,
     refreshIndexState,
     importWebUrl,
     reindex,

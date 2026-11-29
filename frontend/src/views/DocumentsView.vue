@@ -4,6 +4,7 @@ import { computed, ref, watch } from "vue";
 import {
   DownloadIcon,
   EyeIcon,
+  FolderSyncIcon,
   GlobeIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -11,7 +12,7 @@ import {
   UploadIcon,
 } from "@lucide/vue";
 
-import { formatLocatorText, type DocumentItem } from "@/api/types";
+import { formatLocatorText, type DocumentItem, type TaskOut } from "@/api/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -64,6 +65,14 @@ const taskPct = computed(() => {
   return Math.round((task.value.completed / task.value.total) * 100);
 });
 
+const taskLabels: Record<TaskOut["kind"], [running: string, completed: string]> = {
+  batch_upload: ["批量入库中", "批量入库完成"],
+  reindex_kb: ["重建中", "重建完成"],
+  reindex_stale: ["重建中", "重建完成"],
+  sync_folder: ["同步目录中", "目录同步完成"],
+};
+const taskIssues = computed(() => task.value?.items.filter((item) => item.errorMessage) ?? []);
+
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dragging = ref(false);
 const actionNotice = ref("");
@@ -93,6 +102,12 @@ async function handleReindexKb(): Promise<void> {
   if (!activeKbId.value) return;
   actionNotice.value = "";
   await docStore.reindexKb(activeKbId.value);
+}
+
+function handleFolderSync(): void {
+  if (!activeKb.value?.syncDir) return;
+  actionNotice.value = "";
+  void docStore.syncKb(activeKb.value.id);
 }
 
 function onFileChange(event: Event): void {
@@ -179,6 +194,17 @@ function statusPillClass(status: DocumentItem["status"]): string {
         </Button>
 
         <Button
+          v-if="activeKb?.syncDir"
+          variant="outline"
+          type="button"
+          :disabled="taskRunning"
+          @click="handleFolderSync"
+        >
+          <FolderSyncIcon class="size-4" />
+          同步目录
+        </Button>
+
+        <Button
           variant="outline"
           type="button"
           :disabled="!activeKbId || taskRunning"
@@ -238,12 +264,15 @@ function statusPillClass(status: DocumentItem["status"]): string {
         <p role="status" class="font-medium text-foreground">
           <template v-if="!task">正在提交任务…</template>
           <template v-else-if="task.status === 'COMPLETED'">
-            {{ task.kind === "batch_upload" ? "批量入库完成" : "重建完成" }} ·
+            {{ taskLabels[task.kind][1] }} ·
             成功 {{ task.succeeded }}，跳过 {{ task.skipped }}，失败 {{ task.failed }}
           </template>
           <template v-else-if="task.status === 'FAILED'">任务失败</template>
+          <template v-else-if="task.kind === 'sync_folder' && task.total === 0">
+            {{ task.status === "PENDING" ? "等待同步目录…" : "正在扫描目录…" }}
+          </template>
           <template v-else>
-            {{ task.kind === "batch_upload" ? "批量入库中" : "重建中" }}
+            {{ taskLabels[task.kind][0] }}
             {{ task.completed }}/{{ task.total }}
           </template>
         </p>
@@ -255,10 +284,9 @@ function statusPillClass(status: DocumentItem["status"]): string {
           :style="{ width: `${taskPct}%` }"
         />
       </div>
-      <ul v-if="task" class="max-h-36 space-y-1 overflow-y-auto pt-1">
+      <ul v-if="taskIssues.length" class="max-h-36 space-y-1 overflow-y-auto pt-1">
         <li
-          v-for="(item, index) in task.items"
-          v-show="item.status === 'SKIPPED' || item.status === 'FAILED'"
+          v-for="(item, index) in taskIssues"
           :key="index"
           class="break-all"
           :class="item.status === 'FAILED' ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'"
@@ -305,13 +333,16 @@ function statusPillClass(status: DocumentItem["status"]): string {
             <TableCell class="font-medium">
               <div class="flex flex-col">
                 <span class="break-all">{{ doc.title }}</span>
+                <span v-if="doc.sourceRelPath" class="break-all text-xs text-muted-foreground">
+                  {{ doc.sourceRelPath }}
+                </span>
                 <span v-if="doc.errorMessage" class="text-xs text-red-600 dark:text-red-400">
                   {{ doc.errorMessage }}
                 </span>
               </div>
             </TableCell>
             <TableCell>
-              <span class="inline-block rounded border bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+              <span class="inline-block rounded border bg-secondary px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                 {{ doc.sourceType.toUpperCase() }}
               </span>
             </TableCell>
@@ -416,7 +447,7 @@ function statusPillClass(status: DocumentItem["status"]): string {
           >
             <div class="mb-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
               <span>#{{ chunk.chunkIndex + 1 }} · {{ formatLocatorText(chunk.locator) }}</span>
-              <Badge variant="outline">
+              <Badge variant="secondary">
                 {{ chunk.hasEmbedding ? "向量+关键词" : "纯关键词" }}
               </Badge>
             </div>

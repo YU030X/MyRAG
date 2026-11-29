@@ -12,9 +12,11 @@ from myrag.db import Database, utc_now
 from myrag.ingestion import (
     DuplicateDocumentError,
     NotFoundError,
+    get_sync_root,
     ingest_file,
     list_reindex_documents,
     reindex_task_document,
+    sync_folder,
 )
 from myrag.llm import LLMClient
 from myrag.models import DocumentOut, TaskItemOut, TaskOut
@@ -31,7 +33,7 @@ class TaskManager:
         self._db = db
         self._vector_cache = vector_cache
         self._indexing = indexing
-        self._queue: asyncio.Queue[tuple[TaskOut, list[_Work]]] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[TaskOut, list[_Work] | None]] = asyncio.Queue()
         self._tasks: dict[str, TaskOut] = {}
         self._worker: asyncio.Task[None] | None = None
 
@@ -69,12 +71,16 @@ class TaskManager:
         work = [partial(self._reindex, row["id"]) for row in rows]
         return self._enqueue("reindex_stale" if stale_only else "reindex_kb", kb_id, items, work)
 
+    def enqueue_folder_sync(self, kb_id: str) -> TaskOut:
+        get_sync_root(self._db, kb_id)
+        return self._enqueue("sync_folder", kb_id, [], None)
+
     def _enqueue(
         self,
-        kind: Literal["batch_upload", "reindex_kb", "reindex_stale"],
+        kind: Literal["batch_upload", "reindex_kb", "reindex_stale", "sync_folder"],
         kb_id: str | None,
         items: list[TaskItemOut],
-        work: list[_Work],
+        work: list[_Work] | None,
     ) -> TaskOut:
         now = utc_now()
         task = TaskOut(
@@ -111,37 +117,65 @@ class TaskManager:
                 self._db, settings, client, doc_id=doc_id, vector_cache=self._vector_cache
             )
 
+    @staticmethod
+    def _finish_item(task: TaskOut, item: TaskItemOut) -> None:
+        task.completed += 1
+        task.succeeded += item.status == "READY"
+        task.skipped += item.status == "SKIPPED"
+        task.failed += item.status == "FAILED"
+        task.updated_at = utc_now()
+
+    async def _sync(self, task: TaskOut) -> None:
+        assert task.kb_id is not None
+
+        def set_plan(items: list[TaskItemOut]) -> None:
+            task.items = items
+            task.total = len(items)
+            task.updated_at = utc_now()
+
+        async with self._indexing() as (settings, client):
+            await sync_folder(
+                self._db, settings, client, kb_id=task.kb_id, vector_cache=self._vector_cache,
+                on_plan=set_plan, on_item=partial(self._finish_item, task),
+            )
+
     async def _run(self) -> None:
         while True:
             task, work = await self._queue.get()
             task.status = "RUNNING"
             task.updated_at = utc_now()
             try:
-                for index, item in enumerate(task.items):
-                    item.status = "RUNNING"
-                    task.updated_at = utc_now()
-                    try:
-                        document = await work[index]()
-                        item.doc_id = document.id
-                        item.error_message = document.error_message
-                        item.status = "READY" if document.status == "READY" else "FAILED"
-                    except DuplicateDocumentError as exc:
-                        item.status = "SKIPPED"
-                        item.error_message = str(exc)
-                    except Exception as exc:
-                        item.status = "FAILED"
-                        item.error_message = str(exc)
-                    task.completed += 1
-                    task.succeeded += item.status == "READY"
-                    task.skipped += item.status == "SKIPPED"
-                    task.failed += item.status == "FAILED"
-                    task.updated_at = utc_now()
+                if work is None:
+                    await self._sync(task)
+                else:
+                    for item, execute in zip(task.items, work, strict=True):
+                        item.status = "RUNNING"
+                        task.updated_at = utc_now()
+                        try:
+                            document = await execute()
+                            item.doc_id = document.id
+                            item.error_message = document.error_message
+                            item.status = "READY" if document.status == "READY" else "FAILED"
+                        except DuplicateDocumentError as exc:
+                            item.status = "SKIPPED"
+                            item.error_message = str(exc)
+                        except Exception as exc:
+                            item.status = "FAILED"
+                            item.error_message = str(exc)
+                        self._finish_item(task, item)
                 task.status = "COMPLETED"
             except asyncio.CancelledError:
                 task.status = "FAILED"
                 raise
+            except Exception as exc:
+                item = TaskItemOut(title="同步目录", status="FAILED", error_message=str(exc))
+                task.items.append(item)
+                task.total += 1
+                self._finish_item(task, item)
+                task.status = "FAILED"
             finally:
                 task.updated_at = utc_now()
                 self._queue.task_done()
                 # 处理结束后立即释放上传内容。
-                work.clear()
+                if work is not None:
+                    work.clear()

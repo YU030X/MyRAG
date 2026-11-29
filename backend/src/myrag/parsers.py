@@ -405,16 +405,20 @@ def parse_html(content: bytes, *, source_url: str | None = None) -> ParsedDocume
     )
 
 
+FILE_PARSERS = {
+    ".md": parse_markdown,
+    ".markdown": parse_markdown,
+    ".txt": parse_text,
+    ".pdf": parse_pdf,
+    ".docx": parse_docx,
+    ".html": parse_html,
+    ".htm": parse_html,
+}
+
+
 def parse_file_bytes(filename: str, content: bytes) -> ParsedDocument:
     lower = filename.lower()
-    if lower.endswith((".md", ".markdown")):
-        return parse_markdown(content)
-    if lower.endswith(".txt"):
-        return parse_text(content)
-    if lower.endswith(".pdf"):
-        return parse_pdf(content)
-    if lower.endswith(".docx"):
-        return parse_docx(content)
-    if lower.endswith((".html", ".htm")):
-        return parse_html(content)
+    for suffix, parser in FILE_PARSERS.items():
+        if lower.endswith(suffix):
+            return parser(content)
     raise ParseError("不支持的文件类型，请上传 .md / .txt / .pdf / .docx / .html")

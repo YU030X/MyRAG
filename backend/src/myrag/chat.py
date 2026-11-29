@@ -4,14 +4,15 @@ import json
 import re
 import uuid
 from collections.abc import AsyncIterator
+from time import perf_counter
 from typing import Any
 
 from myrag.config import Settings
 from myrag.db import Database, utc_now
 from myrag.ingestion import NotFoundError
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
-from myrag.models import CitationItem, MessageOut
-from myrag.retrieval import RetrievedChunk, search_chunks
+from myrag.models import CitationItem, MessageOut, TraceStep
+from myrag.retrieval import RetrievalOutput, RetrievedChunk, search_chunks
 
 INSUFFICIENT_TAG = "[[INSUFFICIENT_EVIDENCE]]"
 DEFAULT_REFUSAL_TEXT = "当前知识库中没有找到足够证据回答这个问题。"
@@ -75,10 +76,13 @@ def _build_messages(
 
 async def _rewrite_query(
     llm_client: LLMClient, history: list[dict[str, str]], question: str
-) -> str:
+) -> tuple[str, TraceStep]:
     if not history:
-        return question
+        return question, TraceStep(
+            step="rewrite", status="skipped", duration_ms=0, summary="首轮提问，无需改写"
+        )
 
+    start = perf_counter()
     messages = [
         {
             "role": "system",
@@ -89,10 +93,78 @@ async def _rewrite_query(
         {"role": "user", "content": question},
     ]
     try:
-        rewritten = await llm_client.chat(messages, temperature=0.0, max_tokens=200)
+        rewritten = (await llm_client.chat(messages, temperature=0.0, max_tokens=200)).strip()
     except (LLMNotConfiguredError, LLMRequestError):
-        return question
-    return rewritten.strip() or question
+        rewritten = ""
+    search_query = rewritten or question
+    return search_query, TraceStep(
+        step="rewrite",
+        status="ok" if rewritten else "degraded",
+        duration_ms=int((perf_counter() - start) * 1000),
+        summary="已改写为独立检索问句" if rewritten else "改写失败，使用原问题",
+        detail={"original": question, "rewritten": search_query},
+    )
+
+
+def _retrieval_steps(result: RetrievalOutput) -> tuple[TraceStep, TraceStep]:
+    retrieval = TraceStep(
+        step="retrieval",
+        status="degraded" if result.embedding_degraded else "ok",
+        duration_ms=result.retrieval_ms,
+        summary=(
+            f"混合召回：关键词 {result.keyword_hits} / 向量 {result.vector_hits}"
+            if result.mode == "hybrid"
+            else f"关键词召回：命中 {result.keyword_hits} 条"
+        ),
+        detail={
+            "mode": result.mode,
+            "keywordHits": result.keyword_hits,
+            "vectorHits": result.vector_hits,
+            "selectedCount": len(result.candidates),
+        },
+    )
+    if result.embedding_degraded:
+        retrieval.detail["degradedReason"] = result.embedding_degraded
+
+    if result.rerank_degraded:
+        status, summary = "degraded", "重排失败，使用 RRF 排序"
+    elif result.reranked and not result.rerank_kept_count:
+        status, summary = "refused", "重排未达到证据置信度阈值"
+    elif result.reranked:
+        status, summary = "ok", f"重排完成，保留 {result.rerank_kept_count} 条"
+    else:
+        status = "skipped"
+        summary = "未调用重排模型" if result.candidates else "无候选片段，跳过重排"
+
+    rerank = TraceStep(
+        step="rerank",
+        status=status,
+        duration_ms=result.rerank_ms,
+        summary=summary,
+        detail={
+            "inputCount": result.rerank_input_count,
+            "keptCount": result.rerank_kept_count,
+            "topScore": result.rerank_top_score,
+        },
+    )
+    if result.rerank_degraded:
+        rerank.detail["degradedReason"] = result.rerank_degraded
+    return retrieval, rerank
+
+
+def _generation_step(insufficient: bool, duration_ms: int | None = None) -> TraceStep:
+    if duration_ms is None:
+        summary = "证据不足，未调用生成模型"
+    elif insufficient:
+        summary = "模型未能基于证据作答"
+    else:
+        summary = "回答生成完成"
+    return TraceStep(
+        step="generate",
+        status="refused" if insufficient else "ok",
+        duration_ms=duration_ms or 0,
+        summary=summary,
+    )
 
 
 def _extract_citations(
@@ -159,6 +231,7 @@ def _persist_turn(
     answer: str,
     citations: list[CitationItem],
     insufficient_evidence: bool,
+    trace: list[TraceStep],
 ) -> MessageOut:
     now = utc_now()
     user_msg_id = str(uuid.uuid4())
@@ -180,14 +253,15 @@ def _persist_turn(
             """
             INSERT INTO messages (
                 id, conversation_id, role, content,
-                citations_json, insufficient_evidence, created_at
-            ) VALUES (?, ?, 'assistant', ?, ?, ?, ?)
+                citations_json, trace_json, insufficient_evidence, created_at
+            ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
             """,
             (
                 assistant_msg_id,
                 conv_id,
                 answer,
                 json.dumps(citations_payload, ensure_ascii=False),
+                json.dumps([step.model_dump(by_alias=True) for step in trace], ensure_ascii=False),
                 1 if insufficient_evidence else 0,
                 assistant_time,
             ),
@@ -204,6 +278,7 @@ def _persist_turn(
         role="assistant",
         content=answer,
         citations=citations,
+        trace=trace,
         insufficient_evidence=insufficient_evidence,
         created_at=assistant_time,
     )
@@ -234,24 +309,22 @@ async def ask(
     reranker: Reranker | None = None,
 ) -> MessageOut:
     kb_ids, title, history = _load_conversation_and_history(db, conv_id)
-    search_query = await _rewrite_query(llm_client, history, question)
+    search_query, rewrite = await _rewrite_query(llm_client, history, question)
     retrieval = await search_chunks(
         db, settings, llm_client, kb_ids=kb_ids, query=search_query, reranker=reranker
     )
-    if not retrieval.candidates:
-        return _persist_turn(
-            db,
-            conv_id=conv_id,
-            current_title=title,
-            question=question,
-            answer=DEFAULT_REFUSAL_TEXT,
-            citations=[],
-            insufficient_evidence=True,
-        )
+    trace = [rewrite, *_retrieval_steps(retrieval)]
+    if retrieval.candidates:
+        messages = _build_messages(history, retrieval.candidates, question)
+        start = perf_counter()
+        raw_answer = await llm_client.chat(messages)
+        duration_ms = int((perf_counter() - start) * 1000)
+        answer, citations, insufficient = _finalize_answer(raw_answer, retrieval.candidates)
+        trace.append(_generation_step(insufficient, duration_ms))
+    else:
+        answer, citations, insufficient = DEFAULT_REFUSAL_TEXT, [], True
+        trace.append(_generation_step(insufficient))
 
-    messages = _build_messages(history, retrieval.candidates, question)
-    raw_answer = await llm_client.chat(messages)
-    answer, citations, insufficient = _finalize_answer(raw_answer, retrieval.candidates)
     return _persist_turn(
         db,
         conv_id=conv_id,
@@ -260,6 +333,7 @@ async def ask(
         answer=answer,
         citations=citations,
         insufficient_evidence=insufficient,
+        trace=trace,
     )
 
 
@@ -279,11 +353,19 @@ async def ask_stream(
         return
 
     yield {"event": "stage", "data": {"stage": "retrieving"}}
-    search_query = await _rewrite_query(llm_client, history, question)
+    search_query, rewrite = await _rewrite_query(llm_client, history, question)
+    yield {"event": "trace_step", "data": rewrite.model_dump(by_alias=True)}
     retrieval = await search_chunks(
         db, settings, llm_client, kb_ids=kb_ids, query=search_query, reranker=reranker
     )
+    trace = [rewrite]
+    for step in _retrieval_steps(retrieval):
+        trace.append(step)
+        yield {"event": "trace_step", "data": step.model_dump(by_alias=True)}
     if not retrieval.candidates:
+        generate = _generation_step(True)
+        trace.append(generate)
+        yield {"event": "trace_step", "data": generate.model_dump(by_alias=True)}
         msg = _persist_turn(
             db,
             conv_id=conv_id,
@@ -292,6 +374,7 @@ async def ask_stream(
             answer=DEFAULT_REFUSAL_TEXT,
             citations=[],
             insufficient_evidence=True,
+            trace=trace,
         )
         yield {"event": "delta", "data": {"text": msg.content}}
         yield {"event": "done", "data": msg.model_dump(by_alias=True)}
@@ -304,6 +387,7 @@ async def ask_stream(
     prefix_buf = ""
     prefix_resolved = False
 
+    start = perf_counter()
     try:
         async for delta in llm_client.chat_stream(messages):
             raw_chunks.append(delta)
@@ -327,6 +411,7 @@ async def ask_stream(
     except (LLMNotConfiguredError, LLMRequestError) as exc:
         yield {"event": "error", "data": {"message": str(exc)}}
         return
+    duration_ms = int((perf_counter() - start) * 1000)
 
     if not prefix_resolved and prefix_buf:
         cleaned = prefix_buf.lstrip()
@@ -342,6 +427,9 @@ async def ask_stream(
     if not raw_chunks or (insufficient and answer == DEFAULT_REFUSAL_TEXT):
         yield {"event": "delta", "data": {"text": answer}}
 
+    generate = _generation_step(insufficient, duration_ms)
+    trace.append(generate)
+    yield {"event": "trace_step", "data": generate.model_dump(by_alias=True)}
     msg = _persist_turn(
         db,
         conv_id=conv_id,
@@ -350,5 +438,6 @@ async def ask_stream(
         answer=answer,
         citations=citations,
         insufficient_evidence=insufficient,
+        trace=trace,
     )
     yield {"event": "done", "data": msg.model_dump(by_alias=True)}

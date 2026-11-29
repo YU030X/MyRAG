@@ -108,6 +108,13 @@ def test_rerank_promotes_candidates_before_limit_and_filters_below_threshold(rer
     assert docs == [
         f"{c['documentTitle']}\n部署说明\n{c['text']}" for c in (first, second, third)
     ]
+    conv_id = http.post("/api/conversations", json={"kbIds": search["kbIds"]}).json()["id"]
+    answer = http.post(
+        f"/api/conversations/{conv_id}/messages", json={"question": search["query"]}
+    )
+    _, _, rerank, _ = answer.json()["trace"]
+    assert (rerank["step"], rerank["status"]) == ("rerank", "ok")
+    assert rerank["detail"] == {"inputCount": 3, "keptCount": 2, "topScore": 0.9}
 
 
 def test_rerank_and_embedding_failures_degrade_without_interrupting_chat(rerank_client):
@@ -137,6 +144,14 @@ def test_rerank_and_embedding_failures_degrade_without_interrupting_chat(rerank_
     )
     assert answer.status_code == 200
     assert answer.json()["insufficientEvidence"] is False
+    _, retrieval, rerank, generate = answer.json()["trace"]
+    assert (retrieval["step"], retrieval["status"]) == ("retrieval", "degraded")
+    assert retrieval["detail"]["mode"] == "keyword"
+    assert "回退关键词" in retrieval["detail"]["degradedReason"]
+    assert (rerank["step"], rerank["status"]) == ("rerank", "degraded")
+    assert rerank["detail"]["inputCount"] == 3
+    assert "回退 RRF" in rerank["detail"]["degradedReason"]
+    assert generate["status"] == "ok"
     assert len(llm.chat_calls) == 1
 
 

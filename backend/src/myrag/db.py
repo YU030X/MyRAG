@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     citations_json TEXT NOT NULL DEFAULT '[]',
+    trace_json TEXT NOT NULL DEFAULT '[]',
     insufficient_evidence INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -97,6 +98,12 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("BEGIN IMMEDIATE")
+            columns = conn.execute("PRAGMA table_info(messages)").fetchall()
+            if not any(column["name"] == "trace_json" for column in columns):
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:

@@ -110,12 +110,21 @@ export interface ConversationItem {
   updatedAt: string;
 }
 
+export interface TraceStep {
+  step: "rewrite" | "retrieval" | "rerank" | "generate";
+  status: "ok" | "skipped" | "degraded" | "refused";
+  durationMs: number;
+  summary: string;
+  detail: Record<string, unknown>;
+}
+
 export interface MessageItem {
   id: string;
   conversationId: string;
   role: "user" | "assistant";
   content: string;
   citations: CitationItem[];
+  trace: TraceStep[];
   insufficientEvidence: boolean;
   createdAt: string;
 }

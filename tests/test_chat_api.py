@@ -55,6 +55,13 @@ def test_chat_json_and_streaming_with_citations(client, monkeypatch) -> None:
     assert msg["citations"][0]["locator"]["startLine"] == 3
     assert len(fake_llm.chat_calls) == 1
     assert fake_llm.embed_calls[-1] == ["加班餐补多少？"]
+    assert [(step["step"], step["status"]) for step in msg["trace"]] == [
+        ("rewrite", "skipped"),
+        ("retrieval", "ok"),
+        ("rerank", "skipped"),
+        ("generate", "ok"),
+    ]
+    assert msg["trace"][0]["summary"] == "首轮提问，无需改写"
 
     # 流式 SSE 问答
     rewritten = "加班餐补每晚的标准是多少？"
@@ -71,11 +78,20 @@ def test_chat_json_and_streaming_with_citations(client, monkeypatch) -> None:
         body = "".join(stream_resp.iter_text())
 
     events = _parse_sse_events(body)
-    names = [name for name, _ in events]
-    assert "stage" in names
-    assert "delta" in names
-    assert names[-1] == "done"
+    assert [name for name, _ in events] == [
+        "stage", "trace_step", "trace_step", "trace_step", "stage",
+        "delta", "delta", "trace_step", "done",
+    ]
+    trace = [payload for name, payload in events if name == "trace_step"]
+    assert [step["step"] for step in trace] == ["rewrite", "retrieval", "rerank", "generate"]
+    assert [step["status"] for step in trace] == ["ok", "ok", "skipped", "ok"]
+    assert all(step["durationMs"] >= 0 for step in trace)
+    assert trace[0]["detail"] == {"original": question, "rewritten": rewritten}
+    assert trace[1]["detail"] == {
+        "mode": "hybrid", "keywordHits": 1, "vectorHits": 1, "selectedCount": 1,
+    }
     done_payload = events[-1][1]
+    assert done_payload["trace"] == trace
     assert done_payload["content"] == "加班餐补为 50 元 [1]。"
     assert len(done_payload["citations"]) == 1
     rewrite_chat.assert_awaited_once()
@@ -85,22 +101,25 @@ def test_chat_json_and_streaming_with_citations(client, monkeypatch) -> None:
     # 历史记录持久化与会话标题自动生成
     history = http.get(f"/api/conversations/{conv_id}/messages").json()
     assert len(history) == 4
+    assert history[0]["trace"] == history[2]["trace"] == []
+    assert history[1]["trace"] == msg["trace"]
     assert history[2]["content"] == question
+    assert history[3] == done_payload
     convs = http.get("/api/conversations").json()
     assert convs[0]["title"] == "加班餐补多少？"
 
 
 @pytest.mark.parametrize(
-    ("rewrite_reply", "question", "expected_query"),
+    ("rewrite_reply", "question", "expected_query", "status"),
     [
-        (" 加班餐补标准是多少？ ", "那是多少？", "加班餐补标准是多少？"),
-        (" \n", "加班餐补呢？", "加班餐补呢？"),
-        (LLMRequestError("请求失败"), "加班餐补呢？", "加班餐补呢？"),
-        (LLMNotConfiguredError("未配置模型"), "加班餐补呢？", "加班餐补呢？"),
+        (" 加班餐补标准是多少？ ", "那是多少？", "加班餐补标准是多少？", "ok"),
+        (" \n", "加班餐补呢？", "加班餐补呢？", "degraded"),
+        (LLMRequestError("请求失败"), "加班餐补呢？", "加班餐补呢？", "degraded"),
+        (LLMNotConfiguredError("未配置模型"), "加班餐补呢？", "加班餐补呢？", "degraded"),
     ],
 )
 def test_json_followup_query_rewrite(
-    client, monkeypatch, rewrite_reply, question, expected_query
+    client, monkeypatch, rewrite_reply, question, expected_query, status
 ) -> None:
     http, fake_llm = client
     kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
@@ -120,6 +139,9 @@ def test_json_followup_query_rewrite(
 
     assert response.status_code == 200
     assert response.json()["citations"]
+    rewrite = response.json()["trace"][0]
+    assert rewrite["status"] == status
+    assert rewrite["detail"] == {"original": question, "rewritten": expected_query}
     assert fake_llm.embed_calls[-1] == [expected_query]
     rewrite_call, answer_call = chat.await_args_list
     assert rewrite_call.kwargs == {"temperature": 0.0, "max_tokens": 200}
@@ -168,6 +190,13 @@ def test_no_evidence_short_circuits_llm(client) -> None:
     data = res.json()
     assert data["insufficientEvidence"] is True
     assert data["citations"] == []
+    assert [(step["step"], step["status"]) for step in data["trace"]] == [
+        ("rewrite", "skipped"),
+        ("retrieval", "ok"),
+        ("rerank", "skipped"),
+        ("generate", "refused"),
+    ]
+    assert data["trace"][-1]["durationMs"] == 0
     assert len(fake_llm.chat_calls) == 0
 
 
@@ -201,14 +230,45 @@ def test_low_rerank_score_refuses_without_calling_chat(rerank_client, stream: bo
     if stream:
         events = _parse_sse_events(response.text)
         assert events[0] == ("stage", {"stage": "retrieving"})
-        assert [name for name, _ in events] == ["stage", "delta", "done"]
+        assert [name for name, _ in events] == [
+            "stage", "trace_step", "trace_step", "trace_step", "trace_step", "delta", "done",
+        ]
         msg = events[-1][1]
+        assert [data for name, data in events if name == "trace_step"] == msg["trace"]
     else:
         msg = response.json()
     assert msg["insufficientEvidence"] is True
     assert msg["citations"] == []
+    _, retrieval, rerank, generate = msg["trace"]
+    assert retrieval["detail"]["selectedCount"] == 0
+    assert (rerank["step"], rerank["status"]) == ("rerank", "refused")
+    assert rerank["detail"] == {"inputCount": 1, "keptCount": 0, "topScore": 0.299}
+    assert (generate["step"], generate["status"]) == ("generate", "refused")
+    assert generate["durationMs"] == 0
     assert http.get(url).json()[-1] == msg
     assert len(fake_llm.chat_calls) == 0
+
+
+def test_stream_trace_records_model_refusal(client) -> None:
+    http, llm = client
+    kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
+    http.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={"file": ("policy.txt", "加班餐补标准为每晚 50 元。".encode(), "text/plain")},
+    )
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+    llm.stream_chunks = ["[[INSUFFICIENT_", "EVIDENCE]] 资料缺少审批流程。"]
+    response = http.post(
+        f"/api/conversations/{conv_id}/messages/stream", json={"question": "加班餐补怎么审批？"}
+    )
+    assert response.status_code == 200
+    events = _parse_sse_events(response.text)
+    assert events[-2][0] == "trace_step"
+    assert events[-2][1]["step"] == "generate"
+    assert events[-2][1]["status"] == "refused"
+    assert events[-1][1]["insufficientEvidence"] is True
+    assert events[-1][1]["content"] == "资料缺少审批流程。"
+    assert len(llm.chat_calls) == 1
 
 
 def test_unconfigured_llm_returns_503_gracefully(make_settings) -> None:

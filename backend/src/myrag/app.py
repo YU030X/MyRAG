@@ -687,6 +687,7 @@ def create_app(
                 role=r["role"],
                 content=r["content"],
                 citations=[CitationItem(**c) for c in json.loads(r["citations_json"])],
+                trace=json.loads(r["trace_json"]),
                 insufficient_evidence=bool(r["insufficient_evidence"]),
                 created_at=r["created_at"],
             )

@@ -4,6 +4,7 @@ import { MenuIcon, SendIcon } from "@lucide/vue";
 
 import CitationPanel from "@/components/CitationPanel.vue";
 import ConversationList from "@/components/ConversationList.vue";
+import TraceCard from "@/components/TraceCard.vue";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -57,7 +58,7 @@ watch(
 );
 
 watch(
-  () => [chatStore.messages.length, chatStore.streamingAnswer],
+  () => [chatStore.messages.length, chatStore.streamingAnswer, chatStore.streamingTrace.length],
   async () => {
     await nextTick();
     if (messageListRef.value) {
@@ -198,6 +199,7 @@ function startNewChat(): void {
             </div>
 
             <div v-else class="flex flex-col gap-2">
+              <TraceCard v-if="msg.trace.length > 0" :trace="msg.trace" />
               <div
                 v-if="msg.insufficientEvidence"
                 class="rounded-md border bg-secondary/70 px-3 py-2 text-xs text-muted-foreground"
@@ -211,7 +213,8 @@ function startNewChat(): void {
             </div>
           </template>
 
-          <div v-if="chatStore.streaming" class="flex flex-col gap-2">
+          <div v-if="chatStore.stage" class="flex flex-col gap-2">
+            <TraceCard :trace="chatStore.streamingTrace" live />
             <span class="text-xs text-muted-foreground">
               {{ chatStore.stage === "retrieving" ? "正在检索相关片段..." : "正在生成回答..." }}
             </span>

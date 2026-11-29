@@ -137,12 +137,21 @@ class CitationItem(ApiModel):
     quote: str
 
 
+class TraceStep(ApiModel):
+    step: Literal["rewrite", "retrieval", "rerank", "generate"]
+    status: Literal["ok", "skipped", "degraded", "refused"]
+    duration_ms: int
+    summary: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
 class MessageOut(ApiModel):
     id: str
     conversation_id: str
     role: Literal["user", "assistant"]
     content: str
     citations: list[CitationItem]
+    trace: list[TraceStep] = Field(default_factory=list)
     insufficient_evidence: bool
     created_at: str
 

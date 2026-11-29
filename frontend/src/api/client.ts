@@ -10,6 +10,7 @@ import type {
   ModelTestResponse,
   SearchResponse,
   SystemStatus,
+  TraceStep,
 } from "./types";
 
 async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -107,6 +108,7 @@ export const api = {
 
 export interface StreamCallbacks {
   onStage?: (stage: "retrieving" | "generating") => void;
+  onTraceStep?: (step: TraceStep) => void;
   onDelta?: (text: string) => void;
   onDone?: (message: MessageItem) => void;
   onError?: (message: string) => void;
@@ -151,6 +153,8 @@ export async function askMessageStream(
       if (stage === "retrieving" || stage === "generating") {
         callbacks.onStage?.(stage);
       }
+    } else if (eventName === "trace_step") {
+      callbacks.onTraceStep?.(payload as unknown as TraceStep);
     } else if (eventName === "delta") {
       if (typeof payload.text === "string") {
         callbacks.onDelta?.(payload.text);

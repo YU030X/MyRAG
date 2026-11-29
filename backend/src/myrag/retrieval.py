@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import dataclass, replace
 from sqlite3 import Row
+from time import perf_counter
 from typing import Any, Literal
 
 import numpy as np
@@ -37,6 +38,14 @@ class RetrievalOutput:
     reranked: bool = False
     rerank_top_score: float | None = None
     degraded_reason: str | None = None
+    keyword_hits: int = 0
+    vector_hits: int = 0
+    rerank_input_count: int = 0
+    rerank_kept_count: int = 0
+    retrieval_ms: int = 0
+    rerank_ms: int = 0
+    embedding_degraded: str | None = None
+    rerank_degraded: str | None = None
 
 
 def _placeholders(count: int) -> str:
@@ -61,7 +70,8 @@ async def search_chunks(
         return RetrievalOutput(mode="keyword", candidates=[])
 
     limit = top_k or settings.retrieval_top_k
-    degraded: list[str] = []
+    retrieval_start = perf_counter()
+    embedding_degraded = None
     # 1. FTS5 关键词召回
     kw_rows = await asyncio.to_thread(_keyword_matches, db, unique_kbs, query)
 
@@ -74,7 +84,7 @@ async def search_chunks(
             try:
                 q_vecs = await llm_client.embed([query])
             except (LLMNotConfiguredError, LLMRequestError) as exc:
-                degraded.append(f"向量调用失败，已回退关键词检索（{type(exc).__name__}）")
+                embedding_degraded = f"向量调用失败，已回退关键词检索（{type(exc).__name__}）"
             else:
                 if q_vecs:
                     mode, vec_rows = await asyncio.to_thread(
@@ -82,33 +92,35 @@ async def search_chunks(
                     )
 
     candidates = await asyncio.to_thread(_collect_candidates, db, kw_rows, vec_rows)
+    retrieval_ms = int((perf_counter() - retrieval_start) * 1000)
     reranked = False
     top_score = None
+    rerank_input_count = rerank_kept_count = rerank_ms = 0
+    rerank_degraded = None
     excluded_ids: set[str] = set()
     if settings.rerank_configured and reranker is not None and candidates:
+        rerank_start = perf_counter()
         pool = candidates[: max(limit * 3, 15)]
+        rerank_input_count = len(pool)
         docs = ["\n".join((c.document_title, *c.heading_path, c.text)) for c in pool]
         try:
             scores = await reranker.rerank(query, docs, top_n=len(docs))
         except (LLMNotConfiguredError, LLMRequestError) as exc:
-            degraded.append(f"重排调用失败，已回退 RRF 排序（{type(exc).__name__}）")
+            rerank_degraded = f"重排调用失败，已回退 RRF 排序（{type(exc).__name__}）"
         else:
             reranked = True
             top_score = scores[0][1] if scores else None
             if top_score is None or top_score < settings.rerank_min_score:
-                return RetrievalOutput(
-                    mode=mode,
-                    candidates=[],
-                    reranked=True,
-                    rerank_top_score=top_score,
-                    degraded_reason="；".join(degraded) or None,
-                )
-            candidates = [
-                replace(pool[index], rerank_score=score)
-                for index, score in scores
-                if score >= settings.rerank_min_score
-            ]
-            excluded_ids = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
+                candidates = []
+            else:
+                candidates = [
+                    replace(pool[index], rerank_score=score)
+                    for index, score in scores
+                    if score >= settings.rerank_min_score
+                ]
+                rerank_kept_count = len(candidates)
+                excluded_ids = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
+        rerank_ms = int((perf_counter() - rerank_start) * 1000)
 
     selected = await asyncio.to_thread(
         _select_candidates, db, candidates, limit, expand_adjacent, excluded_ids
@@ -118,7 +130,15 @@ async def search_chunks(
         candidates=selected,
         reranked=reranked,
         rerank_top_score=top_score,
-        degraded_reason="；".join(degraded) or None,
+        degraded_reason="；".join(filter(None, (embedding_degraded, rerank_degraded))) or None,
+        keyword_hits=len(kw_rows),
+        vector_hits=len(vec_rows),
+        rerank_input_count=rerank_input_count,
+        rerank_kept_count=rerank_kept_count,
+        retrieval_ms=retrieval_ms,
+        rerank_ms=rerank_ms,
+        embedding_degraded=embedding_degraded,
+        rerank_degraded=rerank_degraded,
     )
 
 

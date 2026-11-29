@@ -2,7 +2,7 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 
 import { api, askMessageStream } from "@/api/client";
-import type { CitationItem, ConversationItem, MessageItem } from "@/api/types";
+import type { CitationItem, ConversationItem, MessageItem, TraceStep } from "@/api/types";
 
 export const useChatStore = defineStore("chat", () => {
   const conversations = ref<ConversationItem[]>([]);
@@ -14,6 +14,7 @@ export const useChatStore = defineStore("chat", () => {
   const streaming = ref(false);
   const stage = ref<"retrieving" | "generating" | "">("");
   const streamingAnswer = ref("");
+  const streamingTrace = ref<TraceStep[]>([]);
   const askError = ref("");
   const activeCitation = ref<CitationItem | null>(null);
 
@@ -82,6 +83,7 @@ export const useChatStore = defineStore("chat", () => {
     if (!trimmed || streaming.value) return;
 
     askError.value = "";
+    streamingTrace.value = [];
     let convId = activeConversationId.value;
     if (!convId) {
       if (fallbackKbIds.length === 0) {
@@ -98,6 +100,7 @@ export const useChatStore = defineStore("chat", () => {
       role: "user",
       content: trimmed,
       citations: [],
+      trace: [],
       insufficientEvidence: false,
       createdAt: new Date().toISOString(),
     };
@@ -114,13 +117,19 @@ export const useChatStore = defineStore("chat", () => {
         onDelta: (text) => {
           streamingAnswer.value += text;
         },
+        onTraceStep: (step) => {
+          streamingTrace.value.push(step);
+        },
         onDone: (finalMsg) => {
           messages.value = [...messages.value, finalMsg];
           streamingAnswer.value = "";
+          streamingTrace.value = [];
           stage.value = "";
         },
         onError: (msg) => {
           askError.value = msg;
+          streamingTrace.value = [];
+          stage.value = "";
         },
       });
       await loadConversations();
@@ -128,6 +137,7 @@ export const useChatStore = defineStore("chat", () => {
       askError.value = err instanceof Error ? err.message : "发送问题失败";
     } finally {
       streaming.value = false;
+      streamingTrace.value = [];
       stage.value = "";
     }
   }
@@ -155,6 +165,7 @@ export const useChatStore = defineStore("chat", () => {
     streaming,
     stage,
     streamingAnswer,
+    streamingTrace,
     askError,
     activeCitation,
     loadConversations,

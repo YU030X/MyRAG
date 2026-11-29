@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -34,8 +35,13 @@ def _parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
     [
         ("公司加班餐补的申请流程有哪些步骤？", False),
         ("How does Git manage repository history?", False),
+        ("计算机软件保护条例", False),
+        ("法律法规的相关知识点", False),
         (" 费用 呢？ ", True),
-        ("Python 的安装位置？", True),
+        ("Python 的安装位置？", False),
+        ("展开说说", True),
+        ("它有哪些局限？", True),
+        ("那每晚呢？", True),
         ("这项新的审批政策与上述公司规定有何联系？", True),
         ("如果申请材料在本月底才全部补齐呢？", True),
         ("Installation steps?", True),
@@ -247,16 +253,31 @@ def test_chat_highlights_support_after_600_chars_and_keeps_full_quote(
 
 
 @pytest.mark.parametrize(
-    ("rewrite_reply", "question", "expected_query", "status"),
+    ("rewrite_reply", "question", "expected_query", "warning"),
     [
-        (" 加班餐补标准是多少？ ", "那是多少？", "加班餐补标准是多少？", "ok"),
-        (" \n", "加班餐补呢？", "加班餐补呢？", "degraded"),
-        (LLMRequestError("请求失败"), "加班餐补呢？", "加班餐补呢？", "degraded"),
-        (LLMNotConfiguredError("未配置模型"), "加班餐补呢？", "加班餐补呢？", "degraded"),
+        (" 加班餐补标准是多少？ ", "那是多少？", "加班餐补标准是多少？", None),
+        ("  “ 加班餐补标准是多少？ ”\n", "那是多少？", "加班餐补标准是多少？", None),
+        (" \n", "加班餐补呢？", "加班餐补呢？", "empty_content"),
+        (
+            "| 项目 | 标准 |\n| --- | --- |\n" + "| 加班餐补 | 每晚固定发放 50 元 |\n" * 10,
+            "加班餐补呢？",
+            "加班餐补呢？",
+            "invalid_rewrite",
+        ),
+        ("加班餐补说明\n每晚 50 元", "加班餐补呢？", "加班餐补呢？", "invalid_rewrite"),
+        ("每晚发放 50 元。" * 20, "加班餐补呢？", "加班餐补呢？", "invalid_rewrite"),
+        (LLMRequestError("请求失败"), "加班餐补呢？", "加班餐补呢？", "LLMRequestError: 请求失败"),
+        (
+            LLMNotConfiguredError("未配置模型"),
+            "加班餐补呢？",
+            "加班餐补呢？",
+            "LLMNotConfiguredError: 未配置模型",
+        ),
+        (ValueError("响应不是 JSON"), "加班餐补呢？", "加班餐补呢？", "ValueError: 响应不是 JSON"),
     ],
 )
 def test_json_followup_query_rewrite(
-    client, monkeypatch, rewrite_reply, question, expected_query, status
+    client, monkeypatch, caplog, rewrite_reply, question, expected_query, warning
 ) -> None:
     http, fake_llm = client
     kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
@@ -266,7 +287,8 @@ def test_json_followup_query_rewrite(
     )
     conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
     messages_url = f"/api/conversations/{conv_id}/messages"
-    for previous_question in ("有加班餐补吗？", "加班餐补怎么算？", "加班餐补有上限吗？"):
+    long_question = "加班餐补怎么算？" + "补充背景。" * 60
+    for previous_question in ("有加班餐补吗？", long_question, "加班餐补有上限吗？"):
         assert http.post(messages_url, json={"question": previous_question}).status_code == 200
     history = http.get(messages_url).json()
 
@@ -277,15 +299,33 @@ def test_json_followup_query_rewrite(
     assert response.status_code == 200
     assert response.json()["citations"]
     rewrite = response.json()["trace"][0]
-    assert rewrite["status"] == status
+    assert rewrite["status"] == ("degraded" if warning else "ok")
     assert rewrite["detail"] == {"original": question, "rewritten": expected_query}
+    warnings = [
+        message
+        for name, level, message in caplog.record_tuples
+        if name == "myrag.chat" and level == logging.WARNING
+    ]
+    assert warnings == ([f"Query rewrite failed: {warning}"] if warning else [])
     assert fake_llm.embed_calls[-1] == [expected_query]
     rewrite_call, answer_call = chat.await_args_list
-    assert rewrite_call.kwargs == {"temperature": 0.0, "max_tokens": 200}
-    assert rewrite_call.args[0][1:-1] == [
-        {"role": message["role"], "content": message["content"]} for message in history[-4:]
+    assert rewrite_call.kwargs == {"temperature": 0.0, "max_tokens": 1024}
+    assert rewrite_call.args[0] == [
+        {
+            "role": "system",
+            "content": "你是检索问句改写器，不是问答助手。"
+            "绝对不要回答问题，也不要输出解释、列表或表格。"
+            "只将 <followup> 改写为一句简短的独立检索问句（不超过 60 字）。",
+        },
+        {
+            "role": "user",
+            "content": (
+                f"<history>\n用户：{long_question[:300]}\n助手：{history[3]['content']}\n"
+                f"用户：加班餐补有上限吗？\n助手：{history[5]['content']}\n</history>\n\n"
+                f"<followup>\n{question}\n</followup>\n\n只输出改写后的单句检索问句："
+            ),
+        },
     ]
-    assert rewrite_call.args[0][-1] == {"role": "user", "content": question}
     assert answer_call.args[0][-1]["content"].endswith(f"问题：{question}")
     assert http.get(messages_url).json()[-2]["content"] == question
 
@@ -407,6 +447,26 @@ def test_chat_can_skip_rerank_per_request(rerank_client) -> None:
     assert msg["trace"][2]["status"] == "skipped"
     assert fake_reranker.calls == []
     assert len(fake_llm.chat_calls) == 1
+
+
+def test_chat_trace_counts_expanded_neighbors(rerank_client) -> None:
+    http, _, reranker = rerank_client
+    reranker.scores = (0.9,)
+    kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
+    source = "# 流程\n\n填写申请表。\n\n# 标准\n\n加班餐补为每晚 50 元。\n\n# 审批\n\n主管签字。"
+    assert http.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={"file": ("policy.md", source.encode(), "text/markdown")},
+    ).status_code == 201
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+
+    response = http.post(
+        f"/api/conversations/{conv_id}/messages", json={"question": "加班餐补"}
+    )
+    assert response.status_code == 200
+    _, retrieval, rerank, _ = response.json()["trace"]
+    assert retrieval["detail"]["adjacentExpandedCount"] == 2
+    assert retrieval["detail"]["selectedCount"] == rerank["detail"]["keptCount"] + 2 == 3
 
 
 def test_stream_trace_records_model_refusal(client) -> None:

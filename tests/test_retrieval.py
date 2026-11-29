@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from threading import get_ident
 
+import pytest
 from myrag import ingestion, retrieval, services
 from myrag.db import Database
 from myrag.ingestion import ingest_file, reindex_document
@@ -104,11 +105,13 @@ def test_full_fts_results_expand_only_the_first_hit_and_skip_rerank_rejections(
 
         limited = await search_chunks(db, settings, llm, **search, expand_adjacent=False)
         assert limited.keyword_hits == 3
+        assert limited.adjacent_expanded_count == 0
         expected_hits = [(guide.id, 1), (other.id, 0)]
         assert positions(limited) == expected_hits
 
         expanded = await search_chunks(db, settings, llm, **search, expand_adjacent=True)
         assert positions(expanded) == [*expected_hits, (guide.id, 0), (guide.id, 2)]
+        assert expanded.adjacent_expanded_count == 2
 
         reranker = FakeReranker((0.9, 0.8, 0.1))
         reranked = await search_chunks(
@@ -116,6 +119,7 @@ def test_full_fts_results_expand_only_the_first_hit_and_skip_rerank_rejections(
         )
         assert reranked.reranked and reranked.rerank_kept_count == 2
         assert positions(reranked) == [*expected_hits, (guide.id, 2)]
+        assert reranked.adjacent_expanded_count == 1
 
     asyncio.run(run())
 
@@ -169,13 +173,25 @@ def test_child_hits_map_to_one_full_parent_and_expand_only_parents(make_settings
         assert hit.keyword_score == max(child.keyword_score for child in raw.candidates)
         assert hit.fusion_score == max(child.fusion_score for child in raw.candidates)
 
-        result = await search_chunks(
-            db, settings, llm, **search, reranker=FakeReranker((0.1, 0.9)), top_k=1
-        )
-        assert result.rerank_input_count == 2
+        reranker = FakeReranker((0.9, 0.1))
+        result = await search_chunks(db, settings, llm, **search, reranker=reranker, top_k=1)
+        assert reranker.calls == [
+            (search["query"], ["\n".join((hit.document_title, "Main", parent.text))], 1)
+        ]
+        assert result.rerank_input_count == 1
         assert result.rerank_kept_count == 1
         assert [hit.chunk_id for hit in result.candidates] == [parent.id, before.id, after.id]
         assert result.candidates[0].rerank_score == 0.9
+
+        child_result = await search_chunks(
+            db, settings, llm, **search, reranker=reranker, top_k=1, map_to_parent=False
+        )
+        _, child_docs, child_top_n = reranker.calls[-1]
+        assert child_top_n == child_result.rerank_input_count == 2
+        assert child_docs == [
+            "\n".join((c.document_title, "Main", c.text)) for c in raw.candidates
+        ]
+        assert child_result.candidates[0].chunk_id == raw.candidates[0].chunk_id
 
         rebuilt = await reindex_document(db, settings, llm, doc_id=doc.id)
         assert rebuilt.chunk_count == doc.chunk_count
@@ -248,6 +264,66 @@ def test_rerank_promotes_candidates_before_limit_and_filters_below_threshold(rer
     _, _, rerank, _ = answer.json()["trace"]
     assert (rerank["step"], rerank["status"]) == ("rerank", "ok")
     assert rerank["detail"] == {"inputCount": 3, "keptCount": 2, "topScore": 0.9}
+
+
+@pytest.mark.parametrize(
+    ("search_mode", "scores", "kept_scores"),
+    [
+        pytest.param("hybrid", (0.032, 0.2, 0.1, 0.01), [0.2, 0.1], id="relative-cutoff"),
+        pytest.param("hybrid", (0.03, 0.014, 0.005, 0.002), [0.03], id="noise-floor"),
+        pytest.param("keyword", (0.2, 0.05, 0.03, 0.01), [], id="keyword-only"),
+        pytest.param("vector", (0.2, 0.05, 0.03, 0.01), [], id="vector-only"),
+        pytest.param("hybrid", (0.12, 0.11, 0.09, 0.08), [], id="flat-scores"),
+        pytest.param("hybrid", (0.12, 0.11, 0.05, 0.01), [], id="above-fourth-but-near-median"),
+        pytest.param("hybrid", (0.029, 0.008, 0.006, 0.003), [], id="below-noise-floor"),
+        pytest.param("hybrid", (0.2, 0.05, 0.01), [], id="too-few-candidates"),
+    ],
+)
+def test_rerank_low_score_fallback(rerank_client, search_mode, scores, kept_scores):
+    http, llm, reranker = rerank_client
+    search = _seed_rerank_documents(http)
+    if len(scores) == 4:
+        response = http.post(
+            f"/api/knowledge-bases/{search['kbIds'][0]}/documents",
+            files={"file": ("verify.txt", "部署流程包含验收步骤。".encode(), "text/plain")},
+        )
+        assert response.status_code == 201
+    reranker.scores = scores
+
+    result = asyncio.run(
+        search_chunks(
+            http.app.state.db,
+            http.app.state.settings,
+            llm,
+            kb_ids=search["kbIds"],
+            query=search["query"],
+            search_mode=search_mode,
+            reranker=reranker,
+        )
+    )
+    assert result.reranked
+    assert result.rerank_top_score == max(scores)
+    assert result.rerank_input_count == len(scores)
+    assert result.rerank_fallback_passed is bool(kept_scores)
+    assert result.rerank_kept_count == len(kept_scores)
+    assert result.filtered_out_count == len(scores) - len(kept_scores)
+    assert [candidate.rerank_score for candidate in result.candidates] == kept_scores
+
+    if kept_scores:
+        conv_id = http.post("/api/conversations", json={"kbIds": search["kbIds"]}).json()["id"]
+        response = http.post(
+            f"/api/conversations/{conv_id}/messages", json={"question": search["query"]}
+        )
+        assert response.status_code == 200
+        _, _, trace, _ = response.json()["trace"]
+        assert trace["status"] == "ok"
+        assert trace["summary"] == f"低分保底放行，保留 {len(kept_scores)} 条"
+        assert trace["detail"] == {
+            "inputCount": len(scores),
+            "keptCount": len(kept_scores),
+            "topScore": max(scores),
+            "fallbackPassed": True,
+        }
 
 
 def test_rerank_and_embedding_failures_degrade_without_interrupting_chat(rerank_client):

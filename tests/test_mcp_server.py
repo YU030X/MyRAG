@@ -129,7 +129,7 @@ def test_streamable_http_mcp(rerank_client):
     assert result["rerankTopScore"] == pytest.approx(0.9)
     assert result["degradedReason"] is None
     assert result["keywordHits"] == result["vectorHits"] == 2
-    assert result["rerankInputCount"] == result["rerankKeptCount"] == 2
+    assert result["rerankInputCount"] == result["rerankKeptCount"] == 1
     (hit,) = result["candidates"]
     assert hit["chunkId"] == parent["id"] and hit["text"] == parent["text"]
     assert hit["locator"] == parent["locator"]
@@ -140,6 +140,7 @@ def test_streamable_http_mcp(rerank_client):
     context = call("get_chunk_context", chunk_id=hit["chunkId"])
     assert context == {"document": uploaded, "chunk": parent, "chunks": [before, after]}
     raw = call("search_knowledge_base", **search, map_to_parent=False)
+    assert raw["rerankInputCount"] == raw["rerankKeptCount"] == 2
     child_id = raw["candidates"][0]["chunkId"]
     assert child_id != parent["id"]
     assert call("get_chunk_context", chunk_id=child_id) == context

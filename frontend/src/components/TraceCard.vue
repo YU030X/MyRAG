@@ -37,7 +37,9 @@ const latestStep = computed(() => props.trace[props.trace.length - 1]);
 
 const modeLabel = computed(() => {
   const mode = retrievalStep.value?.detail.mode;
-  const reranked = rerankStep.value && rerankStep.value.status === "ok";
+  const reranked = Boolean(
+    rerankStep.value && (rerankStep.value.status === "ok" || rerankStep.value.status === "refused"),
+  );
   if (mode === "keyword") return reranked ? "关键词+重排" : "纯关键词";
   return reranked ? "混合+重排" : "混合 RRF";
 });
@@ -46,6 +48,15 @@ const selectedCount = computed(() => {
   const val = retrievalStep.value?.detail.selectedCount;
   return typeof val === "number" ? val : 0;
 });
+
+const adjacentExpandedCount = computed(() => {
+  const val = retrievalStep.value?.detail.adjacentExpandedCount;
+  return typeof val === "number" && val > 0 ? val : 0;
+});
+
+function formatScore(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? value.toFixed(3) : String(value ?? "");
+}
 
 const indicatorClass = computed(() => {
   if (props.live) return "bg-foreground animate-pulse";
@@ -128,7 +139,17 @@ function nodeDotClass(status?: TraceStep["status"]): string {
           <p v-if="step.step === 'rerank' && step.status !== 'skipped'" class="text-muted-foreground">
             输入 {{ step.detail.inputCount }} 条<span v-if="step.status !== 'degraded'">
               · 保留 {{ step.detail.keptCount }} 条</span
-            ><span v-if="step.detail.topScore != null"> · 最高分 {{ step.detail.topScore }}</span>
+            ><span v-if="step.status === 'ok' && adjacentExpandedCount > 0">
+              · 相邻扩展 +{{ adjacentExpandedCount }} 条</span
+            ><span v-if="step.detail.topScore != null">
+              · 最高分 {{ formatScore(step.detail.topScore) }}</span
+            >
+          </p>
+          <p
+            v-if="step.step === 'retrieval' && adjacentExpandedCount > 0 && (!rerankStep || rerankStep.status !== 'ok')"
+            class="text-muted-foreground"
+          >
+            相邻上下文扩展 +{{ adjacentExpandedCount }} 条（共送入 {{ selectedCount }} 条）
           </p>
           <p v-if="step.detail.degradedReason" class="text-amber-700 dark:text-amber-400">
             {{ step.detail.degradedReason }}

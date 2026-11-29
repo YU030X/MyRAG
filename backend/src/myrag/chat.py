@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from collections.abc import AsyncGenerator
@@ -26,7 +27,7 @@ _SENTENCE_RE = re.compile(
 )
 _REWRITE_REFERENCE_RE = re.compile(
     r"它|这个|那个|这些|那些|其|上述|前面|上面|刚才|刚刚|继续|展开|详细|再举|还有|"
-    r"两者|区别|对比|怎么用|怎么办|为什么|"
+    r"两者|区别|对比|怎么用|怎么办|为什么|呢\s*[?？!！。]*$|"
     r"\b(?:it|its|they|them|their|this|that|these|those|above|previous|former|"
     r"latter|same|more|elaborate|continue)\b",
     re.IGNORECASE,
@@ -98,8 +99,7 @@ def _build_messages(
 def needs_query_rewrite(question: str) -> bool:
     question = question.strip()
     compact = "".join(question.split())
-    chinese_chars = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", compact))
-    if len(compact) <= 10 or 0 < chinese_chars <= 10:
+    if len(compact) <= 5:
         return True
     if _ENGLISH_QUESTION_RE.fullmatch(question) and len(_ENGLISH_WORD_RE.findall(question)) <= 3:
         return True
@@ -123,19 +123,37 @@ async def _rewrite_query(
         )
 
     start = perf_counter()
+    history_text = "\n".join(
+        f"{'用户' if item['role'] == 'user' else '助手'}：{item['content'][:300]}"
+        for item in history[-4:]
+    )
     messages = [
         {
             "role": "system",
-            "content": "根据对话历史，将最后一条用户问题改写成适合检索的独立问句。"
-            "保留提问意图和语言，只输出改写后的问题本身。",
+            "content": "你是检索问句改写器，不是问答助手。"
+            "绝对不要回答问题，也不要输出解释、列表或表格。"
+            "只将 <followup> 改写为一句简短的独立检索问句（不超过 60 字）。",
         },
-        *history[-4:],
-        {"role": "user", "content": question},
+        {
+            "role": "user",
+            "content": f"<history>\n{history_text}\n</history>\n\n"
+            f"<followup>\n{question}\n</followup>\n\n只输出改写后的单句检索问句：",
+        },
     ]
     try:
-        rewritten = (await llm_client.chat(messages, temperature=0.0, max_tokens=200)).strip()
-    except (LLMNotConfiguredError, LLMRequestError):
+        rewritten = (await llm_client.chat(messages, temperature=0.0, max_tokens=1024)).strip()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Query rewrite failed: %s: %s", type(exc).__name__, exc)
         rewritten = ""
+    else:
+        quote_pairs = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』"}
+        if len(rewritten) >= 2 and quote_pairs.get(rewritten[0]) == rewritten[-1]:
+            rewritten = rewritten[1:-1].strip()
+        if not rewritten:
+            logging.getLogger(__name__).warning("Query rewrite failed: empty_content")
+        elif len(rewritten.splitlines()) > 1 or len(rewritten) > max(len(question) * 4, 150):
+            logging.getLogger(__name__).warning("Query rewrite failed: invalid_rewrite")
+            rewritten = ""
     search_query = rewritten or question
     return search_query, TraceStep(
         step="rewrite",
@@ -165,9 +183,13 @@ def _retrieval_steps(result: RetrievalOutput) -> tuple[TraceStep, TraceStep]:
     )
     if result.embedding_degraded:
         retrieval.detail["degradedReason"] = result.embedding_degraded
+    if result.adjacent_expanded_count > 0:
+        retrieval.detail["adjacentExpandedCount"] = result.adjacent_expanded_count
 
     if result.rerank_degraded:
         status, summary = "degraded", "重排失败，使用 RRF 排序"
+    elif result.rerank_fallback_passed:
+        status, summary = "ok", f"低分保底放行，保留 {result.rerank_kept_count} 条"
     elif result.reranked and not result.rerank_kept_count:
         status, summary = "refused", "重排未达到证据置信度阈值"
     elif result.reranked:
@@ -189,6 +211,8 @@ def _retrieval_steps(result: RetrievalOutput) -> tuple[TraceStep, TraceStep]:
     )
     if result.rerank_degraded:
         rerank.detail["degradedReason"] = result.rerank_degraded
+    if result.rerank_fallback_passed:
+        rerank.detail["fallbackPassed"] = True
     return retrieval, rerank
 
 

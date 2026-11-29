@@ -5,6 +5,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from sqlite3 import Row
+from statistics import median
 from threading import Lock
 from time import perf_counter
 from typing import Any, Literal
@@ -121,6 +122,8 @@ class RetrievalOutput:
     rerank_ms: int = 0
     embedding_degraded: str | None = None
     rerank_degraded: str | None = None
+    rerank_fallback_passed: bool = False
+    adjacent_expanded_count: int = 0
 
 
 def _placeholders(count: int) -> str:
@@ -154,6 +157,9 @@ async def search_chunks(
         return RetrievalOutput(mode=mode, candidates=[])
 
     limit = top_k or settings.retrieval_top_k
+    effective_min_vec_score = (
+        settings.retrieval_min_score if retrieval_min_score is None else retrieval_min_score
+    )
     retrieval_start = perf_counter()
     embedding_degraded = None
     # 1. FTS5 关键词召回
@@ -181,9 +187,7 @@ async def search_chunks(
                     unique_kbs,
                     settings.embedding_model,
                     q_vecs[0],
-                    settings.retrieval_min_score
-                    if retrieval_min_score is None
-                    else retrieval_min_score,
+                    effective_min_vec_score,
                 )
 
     if not vector_only:
@@ -194,9 +198,11 @@ async def search_chunks(
         )
 
     candidates = await asyncio.to_thread(_collect_candidates, db, kw_rows, vec_rows, rrf_k)
-    recalled = candidates
+    if map_to_parent:
+        candidates = await asyncio.to_thread(_map_to_parents, db, candidates)
     retrieval_ms = int((perf_counter() - retrieval_start) * 1000)
     reranked = False
+    rerank_fallback_passed = False
     top_score = None
     rerank_input_count = rerank_kept_count = rerank_ms = 0
     rerank_degraded = None
@@ -219,27 +225,28 @@ async def search_chunks(
         else:
             reranked = True
             top_score = scores[0][1] if scores else None
-            if top_score is None or top_score < threshold:
-                candidates = []
-            else:
-                candidates = [
-                    replace(pool[index], rerank_score=score)
-                    for index, score in scores
-                    if score >= threshold
-                ]
-                rerank_kept_count = len(candidates)
+            noise_floor = 0.03
+            if top_score is not None and noise_floor <= top_score < threshold and len(scores) >= 4:
+                top_cand = pool[scores[0][0]]
+                if (
+                    top_cand.keyword_score is not None
+                    and top_cand.vector_score is not None
+                    and top_cand.vector_score >= effective_min_vec_score
+                    and top_score >= max(scores[3][1], median(score for _, score in scores)) * 3.0
+                ):
+                    rerank_fallback_passed = True
+                    threshold = max(noise_floor, top_score * 0.5)
+            candidates = [
+                replace(pool[index], rerank_score=score)
+                for index, score in scores
+                if score >= threshold
+            ]
+            rerank_kept_count = len(candidates)
             if map_to_parent:
-                rejected = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
-                excluded_ids = {c.parent_id or c.chunk_id for c in pool if c.chunk_id in rejected}
-                # 精排池外的召回块也没有被判为低分。
-                excluded_ids -= {
-                    c.parent_id or c.chunk_id for c in recalled if c.chunk_id not in rejected
-                }
+                excluded_ids = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
         rerank_ms = int((perf_counter() - rerank_start) * 1000)
 
-    if map_to_parent:
-        candidates = await asyncio.to_thread(_map_to_parents, db, candidates)
-    selected = await asyncio.to_thread(
+    selected, adjacent_expanded_count = await asyncio.to_thread(
         _select_candidates, db, candidates, limit, expand_adjacent and map_to_parent, excluded_ids
     )
     return RetrievalOutput(
@@ -257,6 +264,8 @@ async def search_chunks(
         rerank_ms=rerank_ms,
         embedding_degraded=embedding_degraded,
         rerank_degraded=rerank_degraded,
+        rerank_fallback_passed=rerank_fallback_passed,
+        adjacent_expanded_count=adjacent_expanded_count,
     )
 
 
@@ -416,32 +425,36 @@ def _row_to_chunk(
 
 
 def _map_to_parents(db: Database, candidates: list[RetrievedChunk]) -> list[RetrievedChunk]:
-    groups: dict[str, list[RetrievedChunk]] = defaultdict(list)
-    for chunk in candidates:
-        if chunk.parent_id is not None:
-            groups[chunk.parent_id].append(chunk)
-    if not groups:
+    parent_ids = tuple(dict.fromkeys(c.parent_id for c in candidates if c.parent_id is not None))
+    if not parent_ids:
         return candidates
 
     with db.connect() as conn:
         rows = conn.execute(
-            _CHUNK_SELECT + f"WHERE c.id IN ({_placeholders(len(groups))})", tuple(groups)
+            _CHUNK_SELECT + f"WHERE c.id IN ({_placeholders(len(parent_ids))})", parent_ids
         ).fetchall()
+    parent_rows = {row["id"]: row for row in rows}
+    groups: dict[str, list[RetrievedChunk]] = defaultdict(list)
+    for chunk in candidates:
+        key = chunk.parent_id if chunk.parent_id in parent_rows else chunk.chunk_id
+        groups[key].append(chunk)
 
-    parents = [chunk for chunk in candidates if chunk.parent_id is None]
-    for row in rows:
-        hits = groups[row["id"]]
-        parent = _row_to_chunk(
-            row,
-            max(hit.fusion_score for hit in hits),
-            max((hit.vector_score for hit in hits if hit.vector_score is not None), default=None),
-            max((hit.keyword_score for hit in hits if hit.keyword_score is not None), default=None),
-        )
+    parents = []
+    for chunk_id, hits in groups.items():
+        row = parent_rows.get(chunk_id)
+        if row is None:
+            parents.extend(hits)
+            continue
         parents.append(
-            replace(
-                parent,
-                rerank_score=max(
-                    (hit.rerank_score for hit in hits if hit.rerank_score is not None), default=None
+            _row_to_chunk(
+                row,
+                max(hit.fusion_score for hit in hits),
+                vector_score=max(
+                    (hit.vector_score for hit in hits if hit.vector_score is not None), default=None
+                ),
+                keyword_score=max(
+                    (hit.keyword_score for hit in hits if hit.keyword_score is not None),
+                    default=None,
                 ),
             )
         )
@@ -449,16 +462,12 @@ def _map_to_parents(db: Database, candidates: list[RetrievedChunk]) -> list[Retr
     def score(value: float | None) -> float:
         return value if value is not None else float("-inf")
 
-    order = list(dict.fromkeys(c.parent_id or c.chunk_id for c in candidates))
-    positions = {parent_id: index for index, parent_id in enumerate(order)}
     return sorted(
         parents,
         key=lambda c: (
-            -score(c.rerank_score),
             -c.fusion_score,
             -score(c.vector_score),
             -score(c.keyword_score),
-            positions[c.chunk_id],
         ),
     )
 
@@ -469,7 +478,7 @@ def _select_candidates(
     limit: int,
     expand_adjacent: bool,
     excluded_ids: set[str],
-) -> list[RetrievedChunk]:
+) -> tuple[list[RetrievedChunk], int]:
     selected: list[RetrievedChunk] = []
     per_doc_count: dict[str, int] = {}
     for candidate in candidates:
@@ -482,10 +491,11 @@ def _select_candidates(
             break
 
     if not expand_adjacent or not selected:
-        return selected
+        return selected, 0
 
     # 满额时只补首位命中的紧邻上下文。
-    at_limit = len(selected) >= limit
+    hit_count = len(selected)
+    at_limit = hit_count >= limit
     seeds = selected[:1] if at_limit else list(selected)
     expanded_limit = limit + 2 if at_limit else limit
     seen_ids = excluded_ids | {c.chunk_id for c in selected}
@@ -507,6 +517,6 @@ def _select_candidates(
                 seen_ids.add(row["id"])
                 selected.append(_row_to_chunk(row, seed.fusion_score * 0.5))
                 if len(selected) >= expanded_limit:
-                    return selected
+                    return selected, len(selected) - hit_count
 
-    return selected
+    return selected, len(selected) - hit_count

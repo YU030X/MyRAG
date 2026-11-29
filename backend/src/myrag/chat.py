@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from time import perf_counter
 from typing import Any
+
+from anyio import CancelScope
+from anyio.lowlevel import checkpoint
 
 from myrag.config import Settings
 from myrag.db import Database, utc_now
@@ -21,6 +24,20 @@ _CITATION_RE = re.compile(r"\[(\d{1,3})\]")
 _SENTENCE_RE = re.compile(
     r"(?:(?<=\w)\.(?=\w)|[^。！？.!?\r\n])+[。！？.!?]*(?:[ \t]*\[\d{1,3}\])*"
 )
+_REWRITE_REFERENCE_RE = re.compile(
+    r"它|这个|那个|这些|那些|其|上述|前面|上面|刚才|刚刚|继续|展开|详细|再举|还有|"
+    r"两者|区别|对比|怎么用|怎么办|为什么|"
+    r"\b(?:it|its|they|them|their|this|that|these|those|above|previous|former|"
+    r"latter|same|more|elaborate|continue)\b",
+    re.IGNORECASE,
+)
+_REWRITE_PREFIX_RE = re.compile(
+    r"^(?:那|所以|但是|不过|另外|还有|如果|要是|换成|改成|"
+    r"(?:and|but|so)\s|(?:what|how)\s+about\b)",
+    re.IGNORECASE,
+)
+_ENGLISH_QUESTION_RE = re.compile(r"[a-zA-Z\s.,!?;:'’\-]+")
+_ENGLISH_WORD_RE = re.compile(r"[a-zA-Z]+(?:['’-][a-zA-Z]+)*")
 
 SYSTEM_PROMPT = """你是一个个人知识库问答助手。请严格遵循以下规则作答：
 1. 只能根据下方 <evidence> 中的编号资料回答问题，不要使用资料之外的猜测。
@@ -78,12 +95,31 @@ def _build_messages(
     return messages
 
 
+def needs_query_rewrite(question: str) -> bool:
+    question = question.strip()
+    compact = "".join(question.split())
+    chinese_chars = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", compact))
+    if len(compact) <= 10 or 0 < chinese_chars <= 10:
+        return True
+    if _ENGLISH_QUESTION_RE.fullmatch(question) and len(_ENGLISH_WORD_RE.findall(question)) <= 3:
+        return True
+    return bool(_REWRITE_REFERENCE_RE.search(question) or _REWRITE_PREFIX_RE.match(question))
+
+
 async def _rewrite_query(
     llm_client: LLMClient, history: list[dict[str, str]], question: str
 ) -> tuple[str, TraceStep]:
     if not history:
         return question, TraceStep(
             step="rewrite", status="skipped", duration_ms=0, summary="首轮提问，无需改写"
+        )
+    if not needs_query_rewrite(question):
+        return question, TraceStep(
+            step="rewrite",
+            status="skipped",
+            duration_ms=0,
+            summary="独立新问题，无需改写",
+            detail={"original": question, "rewritten": question},
         )
 
     start = perf_counter()
@@ -259,15 +295,17 @@ def _persist_turn(
     citations_payload = [c.model_dump(by_alias=True) for c in citations]
 
     with db.connect() as conn:
-        conn.execute(
+        inserted = conn.execute(
             """
             INSERT INTO messages (
                 id, conversation_id, role, content,
                 citations_json, insufficient_evidence, created_at
-            ) VALUES (?, ?, 'user', ?, '[]', 0, ?)
+            ) SELECT ?, id, 'user', ?, '[]', 0, ? FROM conversations WHERE id = ?
             """,
-            (user_msg_id, conv_id, question, now),
+            (user_msg_id, question, now, conv_id),
         )
+        if inserted.rowcount == 0:
+            raise NotFoundError("会话不存在")
         assistant_time = utc_now()
         conn.execute(
             """
@@ -376,7 +414,7 @@ async def ask_stream(
     use_rerank: bool | None = None,
     reranker: Reranker | None = None,
     vector_cache: VectorIndexCache | None = None,
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[dict[str, Any], None]:
     try:
         kb_ids, title, history = _load_conversation_and_history(db, conv_id)
     except NotFoundError as exc:
@@ -404,6 +442,7 @@ async def ask_stream(
         generate = _generation_step(True)
         trace.append(generate)
         yield {"event": "trace_step", "data": generate.model_dump(by_alias=True)}
+        await checkpoint()
         msg = _persist_turn(
             db,
             conv_id=conv_id,
@@ -426,8 +465,9 @@ async def ask_stream(
     prefix_resolved = False
 
     start = perf_counter()
+    deltas = llm_client.chat_stream(messages)
     try:
-        async for delta in llm_client.chat_stream(messages):
+        async for delta in deltas:
             raw_chunks.append(delta)
             if not prefix_resolved:
                 prefix_buf += delta
@@ -449,6 +489,11 @@ async def ask_stream(
     except (LLMNotConfiguredError, LLMRequestError) as exc:
         yield {"event": "error", "data": {"message": str(exc)}}
         return
+    finally:
+        close = getattr(deltas, "aclose", None)
+        if close is not None:
+            with CancelScope(shield=True):
+                await close()
     duration_ms = int((perf_counter() - start) * 1000)
 
     if not prefix_resolved and prefix_buf:
@@ -468,6 +513,7 @@ async def ask_stream(
     generate = _generation_step(insufficient, duration_ms)
     trace.append(generate)
     yield {"event": "trace_step", "data": generate.model_dump(by_alias=True)}
+    await checkpoint()
     msg = _persist_turn(
         db,
         conv_id=conv_id,

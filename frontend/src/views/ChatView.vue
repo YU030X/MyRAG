@@ -22,6 +22,7 @@ const {
   conversations,
   activeConversationId,
   messages,
+  loadingMessages,
   streaming,
   stage,
   streamingAnswer,
@@ -60,7 +61,8 @@ const filteredKbs = computed(() => {
 });
 
 const canSend = computed(
-  () => Boolean(question.value.trim()) && !streaming.value && kbs.value.length > 0,
+  () =>
+    Boolean(question.value.trim()) && !streaming.value && !loadingMessages.value && kbs.value.length > 0,
 );
 
 watch(
@@ -146,11 +148,15 @@ onBeforeUnmount(() => {
 
 async function handleSend(): Promise<void> {
   const text = question.value.trim();
-  if (!text || streaming.value || kbs.value.length === 0) return;
+  if (!canSend.value) return;
   question.value = "";
   kbPopoverOpen.value = false;
   void nextTick(syncTextareaHeight);
   await chatStore.sendQuestion(text, effectiveKbIds.value);
+}
+
+function handleStop(): void {
+  chatStore.stopStreaming();
 }
 
 function onInputKeydown(event: KeyboardEvent): void {
@@ -373,17 +379,26 @@ defineExpose({ focusInput });
               </div>
             </div>
 
-            <!-- Circular Send Button with 90° Counter-Clockwise Arrow Rotation -->
             <button
               type="button"
               class="composer-send-btn"
-              :class="{ 'is-ready': canSend }"
-              :disabled="!canSend"
-              aria-label="发送问题"
-              title="发送问题"
-              @click="handleSend"
+              :class="{ 'is-ready': streaming || canSend }"
+              :disabled="!streaming && !canSend"
+              :aria-label="streaming ? '停止生成' : '发送问题'"
+              :title="streaming ? '停止生成' : '发送问题'"
+              @click="streaming ? handleStop() : handleSend()"
             >
               <svg
+                v-if="streaming"
+                class="composer-stop-icon"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <rect x="4" y="4" width="16" height="16" rx="3" />
+              </svg>
+              <svg
+                v-else
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -411,6 +426,10 @@ defineExpose({ focusInput });
 </template>
 
 <style scoped>
+.composer-send-btn.is-ready .composer-stop-icon {
+  transform: none;
+}
+
 .markdown-body :deep(p) {
   margin-bottom: 0.65rem;
 }

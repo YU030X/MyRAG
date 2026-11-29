@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+from anyio import create_task_group
+from anyio.lowlevel import checkpoint
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
+from starlette.types import Message, Receive, Scope, Send
 
 from myrag import services
 from myrag.chat import ask, ask_stream
@@ -115,6 +118,30 @@ def _validate_optional_http_url(url: str, label: str) -> str:
 
 def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+class _ChatStreamingResponse(StreamingResponse):
+    body_iterator: AsyncGenerator[str, None]
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Listen while the model is between chunks, even on ASGI 2.4+.
+        async with aclosing(self.body_iterator), create_task_group() as tasks:
+            async def cancel_on_disconnect() -> None:
+                await self.listen_for_disconnect(receive)
+                tasks.cancel_scope.cancel()
+
+            async def send_chunk(message: Message) -> None:
+                try:
+                    await send(message)
+                except OSError:
+                    tasks.cancel_scope.cancel()
+                    await checkpoint()
+
+            tasks.start_soon(cancel_on_disconnect)
+            try:
+                await self.stream_response(send_chunk)
+            finally:
+                tasks.cancel_scope.cancel()
 
 
 def create_app(
@@ -710,8 +737,8 @@ def create_app(
     async def send_message_stream(
         conv_id: str, body: AskRequest, request: Request
     ) -> StreamingResponse:
-        async def event_generator() -> AsyncIterator[str]:
-            async for item in ask_stream(
+        async def event_generator() -> AsyncGenerator[str, None]:
+            events = ask_stream(
                 request.app.state.db,
                 request.app.state.settings,
                 request.app.state.llm_client,
@@ -720,10 +747,15 @@ def create_app(
                 use_rerank=body.use_rerank,
                 reranker=request.app.state.reranker,
                 vector_cache=request.app.state.vector_cache,
-            ):
-                yield _format_sse(item["event"], item["data"])
+            )
+            async with aclosing(events):
+                try:
+                    async for item in events:
+                        yield _format_sse(item["event"], item["data"])
+                except NotFoundError as exc:
+                    yield _format_sse("error", {"message": str(exc)})
 
-        return StreamingResponse(
+        return _ChatStreamingResponse(
             event_generator(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

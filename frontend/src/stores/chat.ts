@@ -17,6 +17,35 @@ export const useChatStore = defineStore("chat", () => {
   const streamingTrace = ref<TraceStep[]>([]);
   const askError = ref("");
   const activeCitation = ref<CitationItem | null>(null);
+  let activeAbortController: AbortController | null = null;
+  let messageLoadId = 0;
+
+  function clearStreaming(): void {
+    activeAbortController = null;
+    streaming.value = false;
+    stage.value = "";
+    streamingAnswer.value = "";
+    streamingTrace.value = [];
+  }
+
+  function stopStreaming(): void {
+    if (!streaming.value || !activeAbortController) return;
+    activeAbortController.abort();
+    const answer = streamingAnswer.value.trim();
+    if (answer) {
+      messages.value.push({
+        id: `stopped-${Date.now()}`,
+        conversationId: activeConversationId.value,
+        role: "assistant",
+        content: `${answer}\n\n*（已手动停止生成）*`,
+        citations: [],
+        trace: [...streamingTrace.value],
+        insufficientEvidence: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    clearStreaming();
+  }
 
   async function loadConversations(): Promise<void> {
     loadingConversations.value = true;
@@ -26,9 +55,7 @@ export const useChatStore = defineStore("chat", () => {
         activeConversationId.value &&
         !conversations.value.some((c) => c.id === activeConversationId.value)
       ) {
-        activeConversationId.value = "";
-        messages.value = [];
-        activeCitation.value = null;
+        await selectConversation("");
       }
     } finally {
       loadingConversations.value = false;
@@ -36,18 +63,22 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   async function selectConversation(convId: string): Promise<void> {
+    stopStreaming();
+    const loadId = ++messageLoadId;
+    if (activeConversationId.value !== convId) messages.value = [];
     activeConversationId.value = convId;
     activeCitation.value = null;
     askError.value = "";
+    loadingMessages.value = Boolean(convId);
     if (!convId) {
       messages.value = [];
       return;
     }
-    loadingMessages.value = true;
     try {
-      messages.value = await api.listMessages(convId);
+      const loaded = await api.listMessages(convId);
+      if (loadId === messageLoadId) messages.value = loaded;
     } finally {
-      loadingMessages.value = false;
+      if (loadId === messageLoadId) loadingMessages.value = false;
     }
   }
 
@@ -69,11 +100,10 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   async function deleteConversation(convId: string): Promise<void> {
+    stopStreaming();
     await api.deleteConversation(convId);
     if (activeConversationId.value === convId) {
-      activeConversationId.value = "";
-      messages.value = [];
-      activeCitation.value = null;
+      await selectConversation("");
     }
     await loadConversations();
   }
@@ -84,7 +114,7 @@ export const useChatStore = defineStore("chat", () => {
     useRerank?: boolean | null,
   ): Promise<void> {
     const trimmed = question.trim();
-    if (!trimmed || streaming.value) return;
+    if (!trimmed || streaming.value || loadingMessages.value) return;
 
     askError.value = "";
     streamingTrace.value = [];
@@ -109,6 +139,9 @@ export const useChatStore = defineStore("chat", () => {
       createdAt: new Date().toISOString(),
     };
     messages.value = [...messages.value, tempUserMsg];
+    const controller = new AbortController();
+    activeAbortController = controller;
+    const isActive = () => activeAbortController === controller;
     streaming.value = true;
     stage.value = "retrieving";
     streamingAnswer.value = "";
@@ -119,35 +152,36 @@ export const useChatStore = defineStore("chat", () => {
         trimmed,
         {
           onStage: (s) => {
-            stage.value = s;
+            if (isActive()) stage.value = s;
           },
           onDelta: (text) => {
-            streamingAnswer.value += text;
+            if (isActive()) streamingAnswer.value += text;
           },
           onTraceStep: (step) => {
-            streamingTrace.value.push(step);
+            if (isActive()) streamingTrace.value.push(step);
           },
           onDone: (finalMsg) => {
+            if (!isActive()) return;
             messages.value = [...messages.value, finalMsg];
-            streamingAnswer.value = "";
-            streamingTrace.value = [];
-            stage.value = "";
+            clearStreaming();
           },
           onError: (msg) => {
+            if (!isActive()) return;
             askError.value = msg;
-            streamingTrace.value = [];
-            stage.value = "";
+            clearStreaming();
           },
         },
-        { useRerank },
+        { signal: controller.signal, useRerank },
       );
-      await loadConversations();
+      if (!controller.signal.aborted) await loadConversations();
     } catch (err) {
-      askError.value = err instanceof Error ? err.message : "发送问题失败";
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        if (isActive()) stopStreaming();
+      } else if (isActive()) {
+        askError.value = err instanceof Error ? err.message : "发送问题失败";
+      }
     } finally {
-      streaming.value = false;
-      streamingTrace.value = [];
-      stage.value = "";
+      if (isActive()) clearStreaming();
     }
   }
 
@@ -184,6 +218,7 @@ export const useChatStore = defineStore("chat", () => {
     togglePinConversation,
     deleteConversation,
     sendQuestion,
+    stopStreaming,
     openCitation,
     closeCitation,
   };

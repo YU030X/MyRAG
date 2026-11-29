@@ -335,7 +335,7 @@ defineExpose({ focusInput });
                     v-model="kbSearch"
                     type="search"
                     placeholder="搜索知识库..."
-                    class="h-8 w-full rounded-lg border bg-secondary pr-2.5 pl-8 text-xs outline-none focus:border-foreground/30"
+                    class="h-8 w-full rounded-lg border bg-card pr-2.5 pl-8 text-xs outline-none focus:border-foreground/30"
                   />
                 </div>
 

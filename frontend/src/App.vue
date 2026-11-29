@@ -145,7 +145,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="flex h-dvh min-h-0 overflow-hidden bg-background text-foreground">
+  <div class="relative flex h-dvh min-h-0 overflow-hidden bg-background text-foreground">
     <!-- Desktop unified sidebar -->
     <aside
       class="hidden shrink-0 flex-col overflow-hidden border-r bg-card px-3 py-3.5 transition-[width] duration-200 ease-out lg:flex"
@@ -366,7 +366,7 @@ onMounted(() => {
         </Button>
       </div>
 
-      <main class="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <main class="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
         <ChatView
           v-if="activePage === 'chat'"
           ref="chatViewRef"

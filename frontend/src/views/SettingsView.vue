@@ -627,7 +627,7 @@ function presetChipClass(active: boolean): string {
             </p>
           </div>
 
-          <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 select-none">
+          <label class="relative inline-flex shrink-0 cursor-pointer items-center gap-2 select-none">
             <input
               type="checkbox"
               class="peer sr-only"
@@ -638,8 +638,8 @@ function presetChipClass(active: boolean): string {
               class="inline-flex h-[18px] w-8 items-center rounded-full border border-[var(--hairline-strong)] bg-secondary p-0.5 transition-colors peer-checked:border-primary peer-checked:bg-primary"
             >
               <span
-                class="size-3 rounded-full bg-muted-foreground transition-transform"
-                :class="rerankEnabled ? 'translate-x-3.5 bg-primary-foreground' : ''"
+                class="size-3 rounded-full transition-transform"
+                :class="rerankEnabled ? 'translate-x-3.5 bg-primary-foreground' : 'bg-muted-foreground'"
               />
             </span>
             <span class="text-xs text-muted-foreground">{{ rerankEnabled ? "开启" : "关闭" }}</span>
@@ -840,7 +840,7 @@ function presetChipClass(active: boolean): string {
               入库或重建时调用对话模型为切片补充 1–2 句文档语境摘要，提升跨章节检索准确度，同时增加入库耗时与模型调用。
             </p>
           </div>
-          <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 select-none">
+          <label class="relative inline-flex shrink-0 cursor-pointer items-center gap-2 select-none">
             <input
               id="contextual-retrieval"
               v-model="form.contextualRetrievalEnabled"
@@ -853,8 +853,8 @@ function presetChipClass(active: boolean): string {
               aria-hidden="true"
             >
               <span
-                class="size-3 rounded-full bg-muted-foreground transition-transform"
-                :class="form.contextualRetrievalEnabled ? 'translate-x-3.5 bg-primary-foreground' : ''"
+                class="size-3 rounded-full transition-transform"
+                :class="form.contextualRetrievalEnabled ? 'translate-x-3.5 bg-primary-foreground' : 'bg-muted-foreground'"
               />
             </span>
             <span class="text-xs text-muted-foreground" aria-hidden="true">

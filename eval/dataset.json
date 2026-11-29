@@ -1,0 +1,170 @@
+[
+  {
+    "id": "q01",
+    "query": "SQLite WAL busy_timeout BEGIN IMMEDIATE",
+    "expectedDoc": "sqlite-guide",
+    "expectedSnippets": ["WAL", "busy_timeout", "BEGIN IMMEDIATE"]
+  },
+  {
+    "id": "q02",
+    "query": "一直开着的读事务会妨碍预写日志的回收吗？",
+    "expectedDoc": "sqlite-guide",
+    "expectedSnippets": ["long-lived snapshot", "wal_checkpoint(PASSIVE)"]
+  },
+  {
+    "id": "q03",
+    "query": "FTS5 bm25 的排序方向是什么，如何给标题更高权重？",
+    "expectedDoc": "sqlite-guide",
+    "expectedSnippets": ["lower numbers", "bm25(notes_fts, 3.0, 1.0)"]
+  },
+  {
+    "id": "q04",
+    "query": "How do I keep an FTS5 external content table in sync and backfill old notes?",
+    "expectedDoc": "sqlite-guide",
+    "expectedSnippets": ["triggers", "rebuild"]
+  },
+  {
+    "id": "q05",
+    "query": "路由里读文件卡住协程，怎么把阻塞调用交给线程？",
+    "expectedDoc": "fastapi-sse",
+    "expectedSnippets": ["event loop", "asyncio.to_thread"]
+  },
+  {
+    "id": "q06",
+    "query": "What content type and message delimiter does EventSource expect for server-sent events?",
+    "expectedDoc": "fastapi-sse",
+    "expectedSnippets": ["text/event-stream", "空行", "data:"]
+  },
+  {
+    "id": "q07",
+    "query": "SSE 直连正常，经过代理就攒到一起才到浏览器，怎么检查缓冲和保活？",
+    "expectedDoc": "fastapi-sse",
+    "expectedSnippets": ["proxy_buffering off", "heartbeat", "curl -N"]
+  },
+  {
+    "id": "q08",
+    "query": "When the browser disconnects during streaming, how should the subscription be closed?",
+    "expectedDoc": "fastapi-sse",
+    "expectedSnippets": ["request.is_disconnected()", "finally", "subscription.aclose()"]
+  },
+  {
+    "id": "q09",
+    "query": "How do I declare typed Vue props, defaults, and an emitted event payload?",
+    "expectedDoc": "vue-typescript",
+    "expectedSnippets": ["defineProps", "withDefaults", "defineEmits"]
+  },
+  {
+    "id": "q10",
+    "query": "请求成功和失败的载荷不一样，怎么用判别联合做类型收窄？",
+    "expectedDoc": "vue-typescript",
+    "expectedSnippets": ["discriminated union", "status", "message"]
+  },
+  {
+    "id": "q11",
+    "query": "Vue 表单行拖拽后输入框串行，v-for 的 key 应该用什么？",
+    "expectedDoc": "vue-typescript",
+    "expectedSnippets": [":key", "note.id", "数组下标"]
+  },
+  {
+    "id": "q12",
+    "query": "Which command catches Vue template type errors independently of the Vite build?",
+    "expectedDoc": "vue-typescript",
+    "expectedSnippets": ["vue-tsc --noEmit", "Vite"]
+  },
+  {
+    "id": "q13",
+    "query": "改动已经合进公共分支，怎么撤销同时保留共享历史？",
+    "expectedDoc": "git-ci",
+    "expectedSnippets": ["git revert", "inverse commit", "shared history"]
+  },
+  {
+    "id": "q14",
+    "query": "git bisect run exit code 125",
+    "expectedDoc": "git-ci",
+    "expectedSnippets": ["git bisect run", "125", "跳过"]
+  },
+  {
+    "id": "q15",
+    "query": "CI 浅拉取后找不到两个分支的共同祖先，该怎么抓取完整历史？",
+    "expectedDoc": "git-ci",
+    "expectedSnippets": ["shallow clone", "git merge-base", "fetch-depth: 0"]
+  },
+  {
+    "id": "q16",
+    "query": "How do I reproduce a failing package install using the same runner and lockfile?",
+    "expectedDoc": "git-ci",
+    "expectedSnippets": ["lockfile", "npm ci", "运行时版本"]
+  },
+  {
+    "id": "q17",
+    "query": "Linux df -h 有容量但小文件写不进去，怎么查 inode？",
+    "expectedDoc": "linux-ops",
+    "expectedSnippets": ["df -h", "df -i", "inodes"]
+  },
+  {
+    "id": "q18",
+    "query": "What should I check when df and du disagree after a log file is deleted?",
+    "expectedDoc": "linux-ops",
+    "expectedSnippets": ["lsof +L1", "描述符", "reopen"]
+  },
+  {
+    "id": "q19",
+    "query": "进程退出码 137，怎么确认是内存耗尽并找到 cgroup 的计数器？",
+    "expectedDoc": "linux-ops",
+    "expectedSnippets": ["SIGKILL", "memory.events", "oom_kill"]
+  },
+  {
+    "id": "q20",
+    "query": "ss -ltnp 如何确认服务只监听 loopback 地址？",
+    "expectedDoc": "linux-ops",
+    "expectedSnippets": ["ss -ltnp", "127.0.0.1", "loopback"]
+  },
+  {
+    "id": "q21",
+    "query": "Docker 容器反复起停时，在哪看上一轮的退出状态和 OOMKilled 标志？",
+    "expectedDoc": "docker-ops",
+    "expectedSnippets": ["docker compose ps -a", "docker inspect", "OOMKilled"]
+  },
+  {
+    "id": "q22",
+    "query": "A Docker bind mount is writable on the host but fails inside the container. Check UID and GID?",
+    "expectedDoc": "docker-ops",
+    "expectedSnippets": ["bind mount", "UID", "GID", "stat -c"]
+  },
+  {
+    "id": "q23",
+    "query": "容器进程虽然启动了，如何等数据库通过探活才启动 API？",
+    "expectedDoc": "docker-ops",
+    "expectedSnippets": ["healthcheck", "condition: service_healthy", "pg_isready"]
+  },
+  {
+    "id": "q24",
+    "query": "How do I inspect Docker disk usage and cap the size and count of container logs?",
+    "expectedDoc": "docker-ops",
+    "expectedSnippets": ["docker system df -v", "max-size", "max-file"]
+  },
+  {
+    "id": "q25",
+    "query": "关键词和稠密召回的原始分数不可比，怎么按名次融合？",
+    "expectedDoc": "rag-retrieval",
+    "expectedSnippets": ["reciprocal rank fusion", "1 / (k + rank)", "cosine"]
+  },
+  {
+    "id": "q26",
+    "query": "What should a cross-encoder reranker receive, and can it recover passages outside the candidate pool?",
+    "expectedDoc": "rag-retrieval",
+    "expectedSnippets": ["cross-encoder", "标题、章节路径和正文", "候选池"]
+  },
+  {
+    "id": "q27",
+    "query": "检索证据不足时怎样拒答，换模型后是否要重新校准置信度阈值？",
+    "expectedDoc": "rag-retrieval",
+    "expectedSnippets": ["abstention policy", "evidence threshold", "calibrate"]
+  },
+  {
+    "id": "q28",
+    "query": "RAG 子切片召回后如何去重父段落并保持检索顺序？",
+    "expectedDoc": "rag-retrieval",
+    "expectedSnippets": ["parent_id", "deduplicating", "dict.fromkeys"]
+  }
+]

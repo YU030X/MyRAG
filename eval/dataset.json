@@ -166,5 +166,95 @@
     "query": "RAG 子切片召回后如何去重父段落并保持检索顺序？",
     "expectedDoc": "rag-retrieval",
     "expectedSnippets": ["parent_id", "deduplicating", "dict.fromkeys"]
+  },
+  {
+    "id": "q29",
+    "query": "复习一下软件分析架构模式，这一节讲了哪几种组织方式？",
+    "expectedDoc": "binary-analysis-notes",
+    "expectedSnippets": ["读取层", "统一适配器"],
+    "category": "overview"
+  },
+  {
+    "id": "q30",
+    "query": "能带我过一遍 PE 结构概览吗？想知道有哪些部分，各管什么。",
+    "expectedDoc": "binary-analysis-notes",
+    "expectedSnippets": ["COFF 文件头", "导出表", "资源目录"],
+    "category": "overview"
+  },
+  {
+    "id": "q31",
+    "query": "代码混淆分类那段是怎么归纳的？做复习提纲时要记哪些方面？",
+    "expectedDoc": "binary-analysis-notes",
+    "expectedSnippets": ["标识符替换", "控制流改写", "常量表示变化"],
+    "category": "overview"
+  },
+  {
+    "id": "q32",
+    "query": "做二进制分析练习，合法授权与安全合规边界那节提醒了哪些事？",
+    "expectedDoc": "binary-analysis-notes",
+    "expectedSnippets": ["书面授权", "保留期限", "临时副本"],
+    "category": "overview"
+  },
+  {
+    "id": "q33",
+    "query": "帮我串一下 RAG 从粗排到精排的步骤，候选排序前后各做什么？",
+    "expectedDoc": "rag-retrieval",
+    "expectedSnippets": ["reciprocal rank fusion", "cross-encoder"],
+    "category": "overview"
+  },
+  {
+    "id": "q34",
+    "query": "Docker Compose 服务起不来时，那篇运维笔记建议先看哪些状态和探活信息？",
+    "expectedDoc": "docker-ops",
+    "expectedSnippets": ["docker compose ps -a", "pg_isready"],
+    "category": "overview"
+  },
+  {
+    "id": "neg01",
+    "query": "火星探测器的发射窗口通常隔多长时间才出现一次？",
+    "expectedDoc": null,
+    "expectedSnippets": [],
+    "expectRefusal": true,
+    "category": "negative"
+  },
+  {
+    "id": "neg02",
+    "query": "请整理古代青铜器的铸造工艺，陶范法有哪些步骤？",
+    "expectedDoc": null,
+    "expectedSnippets": [],
+    "expectRefusal": true,
+    "category": "negative"
+  },
+  {
+    "id": "neg03",
+    "query": "咖啡豆烘焙曲线怎么看，一爆前后的升温速率有什么区别？",
+    "expectedDoc": null,
+    "expectedSnippets": [],
+    "expectRefusal": true,
+    "category": "negative"
+  },
+  {
+    "id": "neg04",
+    "query": "量子纠缠的贝尔不等式实验怎么判定测量结果是否违背经典预期？",
+    "expectedDoc": null,
+    "expectedSnippets": [],
+    "expectRefusal": true,
+    "category": "negative"
+  },
+  {
+    "id": "neg05",
+    "query": "冰岛火山地貌中，玄武岩柱和盾状火山分别怎么形成？",
+    "expectedDoc": null,
+    "expectedSnippets": [],
+    "expectRefusal": true,
+    "category": "negative"
+  },
+  {
+    "id": "neg06",
+    "query": "南极企鹅冬季的迁徙路线怎么记录，途中主要在哪些海域觅食？",
+    "expectedDoc": null,
+    "expectedSnippets": [],
+    "expectRefusal": true,
+    "category": "negative"
   }
 ]

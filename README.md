@@ -77,12 +77,23 @@ uv run python -m myrag.mcp_server
 
 **Streamable HTTP** 客户端在 Web 服务启动后，将 MCP 服务 URL 设为 `http://127.0.0.1:8000/mcp`。网页保存的模型设置会立即用于后续 MCP 请求。
 
-## 离线评测与压测
+## 检索评测与压测
 
-评测脚本使用内置语料，对比关键词、混合检索和混合检索加 Rerank，并输出 Recall@3、Recall@5、MRR 和 P50 耗时。压测脚本使用一万条合成切片测量向量缓存表现。
+评测脚本默认使用 8 篇内置语料和 40 条样本（34 条正向、6 条域外负样本）离线对比关键词、混合检索和混合检索加 Rerank。报告包含 Recall@3、Recall@5、MRR、拒答准确率、置信度分区计数（Confident / Ambiguous / Refused）和 P50 耗时。
 
 ```powershell
 uv run python eval/run_eval.py
+uv run python eval/run_eval.py --live
+uv run python eval/run_eval.py --live --rerank-models reranker-a reranker-b
+uv run python eval/run_eval.py --contextual
+uv run python eval/run_eval.py --live --db ./snapshot.sqlite3 --dataset ./my-dataset.json --kb-id my-kb
+```
+
+`--live` 使用已配置的 Embedding 和 Reranker API。使用 `--rerank-models` 时，将示例名称替换为服务端支持的模型名。`--contextual` 会另外构建启用上下文前缀的索引并报告指标差值，与 `--live` 一起使用时还需要配置聊天模型。`--db` 以只读方式读取已有 SQLite 库，建议使用稳定快照，并使用与建库时一致的 Embedding 模型；省略 `--kb-id` 时选取最近更新的知识库。
+
+压测脚本使用一万条合成切片测量向量缓存表现。
+
+```powershell
 uv run python eval/bench_vector_cache.py
 ```
 

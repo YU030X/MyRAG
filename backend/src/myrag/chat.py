@@ -326,6 +326,7 @@ async def ask(
     *,
     conv_id: str,
     question: str,
+    use_rerank: bool | None = None,
     reranker: Reranker | None = None,
     vector_cache: VectorIndexCache | None = None,
 ) -> MessageOut:
@@ -337,6 +338,7 @@ async def ask(
         llm_client,
         kb_ids=kb_ids,
         query=search_query,
+        use_rerank=use_rerank,
         reranker=reranker,
         vector_cache=vector_cache,
     )
@@ -371,6 +373,7 @@ async def ask_stream(
     *,
     conv_id: str,
     question: str,
+    use_rerank: bool | None = None,
     reranker: Reranker | None = None,
     vector_cache: VectorIndexCache | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
@@ -389,6 +392,7 @@ async def ask_stream(
         llm_client,
         kb_ids=kb_ids,
         query=search_query,
+        use_rerank=use_rerank,
         reranker=reranker,
         vector_cache=vector_cache,
     )

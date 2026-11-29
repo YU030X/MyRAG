@@ -78,7 +78,11 @@ export const useChatStore = defineStore("chat", () => {
     await loadConversations();
   }
 
-  async function sendQuestion(question: string, fallbackKbIds: string[]): Promise<void> {
+  async function sendQuestion(
+    question: string,
+    fallbackKbIds: string[],
+    useRerank?: boolean | null,
+  ): Promise<void> {
     const trimmed = question.trim();
     if (!trimmed || streaming.value) return;
 
@@ -110,28 +114,33 @@ export const useChatStore = defineStore("chat", () => {
     streamingAnswer.value = "";
 
     try {
-      await askMessageStream(convId, trimmed, {
-        onStage: (s) => {
-          stage.value = s;
+      await askMessageStream(
+        convId,
+        trimmed,
+        {
+          onStage: (s) => {
+            stage.value = s;
+          },
+          onDelta: (text) => {
+            streamingAnswer.value += text;
+          },
+          onTraceStep: (step) => {
+            streamingTrace.value.push(step);
+          },
+          onDone: (finalMsg) => {
+            messages.value = [...messages.value, finalMsg];
+            streamingAnswer.value = "";
+            streamingTrace.value = [];
+            stage.value = "";
+          },
+          onError: (msg) => {
+            askError.value = msg;
+            streamingTrace.value = [];
+            stage.value = "";
+          },
         },
-        onDelta: (text) => {
-          streamingAnswer.value += text;
-        },
-        onTraceStep: (step) => {
-          streamingTrace.value.push(step);
-        },
-        onDone: (finalMsg) => {
-          messages.value = [...messages.value, finalMsg];
-          streamingAnswer.value = "";
-          streamingTrace.value = [];
-          stage.value = "";
-        },
-        onError: (msg) => {
-          askError.value = msg;
-          streamingTrace.value = [];
-          stage.value = "";
-        },
-      });
+        { useRerank },
+      );
       await loadConversations();
     } catch (err) {
       askError.value = err instanceof Error ? err.message : "发送问题失败";

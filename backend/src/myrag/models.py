@@ -207,6 +207,7 @@ class MessageOut(ApiModel):
 
 class AskRequest(ApiModel):
     question: str = Field(min_length=1, max_length=4000)
+    use_rerank: bool | None = None
 
 
 class ModelSettingsOut(ApiModel):

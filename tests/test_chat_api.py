@@ -294,6 +294,29 @@ def test_low_rerank_score_refuses_without_calling_chat(rerank_client, stream: bo
     assert len(fake_llm.chat_calls) == 0
 
 
+def test_chat_can_skip_rerank_per_request(rerank_client) -> None:
+    http, fake_llm, fake_reranker = rerank_client
+    kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
+    http.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={"file": ("policy.txt", "加班餐补标准为每晚 50 元。".encode(), "text/plain")},
+    )
+    fake_reranker.scores = (0.1,)
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+
+    res = http.post(
+        f"/api/conversations/{conv_id}/messages",
+        json={"question": "加班餐补多少？", "useRerank": False},
+    )
+    assert res.status_code == 200
+    msg = res.json()
+    assert msg["insufficientEvidence"] is False
+    assert msg["trace"][2]["step"] == "rerank"
+    assert msg["trace"][2]["status"] == "skipped"
+    assert fake_reranker.calls == []
+    assert len(fake_llm.chat_calls) == 1
+
+
 def test_stream_trace_records_model_refusal(client) -> None:
     http, llm = client
     kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]

@@ -25,6 +25,8 @@ const current = ref<ModelSettings | null>(null);
 const clearLlmKey = ref(false);
 const clearEmbeddingKey = ref(false);
 const clearRerankKey = ref(false);
+const rerankEnabled = ref(false);
+const lastRerankModel = ref("BAAI/bge-reranker-v2-m3");
 
 const testingLlm = ref(false);
 const llmTestResult = ref<ModelTestResponse | null>(null);
@@ -60,6 +62,10 @@ function syncFromSettings(data: ModelSettings): void {
   form.value.rerankApiKey = "";
   form.value.rerankModel = data.rerankModel;
   form.value.rerankMinScore = data.rerankMinScore;
+  rerankEnabled.value = Boolean(data.rerankModel.trim());
+  if (data.rerankModel.trim()) {
+    lastRerankModel.value = data.rerankModel.trim();
+  }
   form.value.retrievalTopK = data.retrievalTopK;
   form.value.retrievalMinScore = data.retrievalMinScore;
   clearLlmKey.value = false;
@@ -99,6 +105,42 @@ function clearSavedRerankKey(): void {
   form.value.rerankApiKey = "";
 }
 
+function toggleRerankEnabled(enabled: boolean): void {
+  rerankEnabled.value = enabled;
+  rerankTestResult.value = null;
+  if (enabled) {
+    if (!form.value.rerankModel.trim()) {
+      form.value.rerankModel = lastRerankModel.value || "BAAI/bge-reranker-v2-m3";
+    }
+  } else if (form.value.rerankModel.trim()) {
+    lastRerankModel.value = form.value.rerankModel.trim();
+  }
+}
+
+function onRerankToggleChange(event: Event): void {
+  toggleRerankEnabled((event.target as HTMLInputElement).checked);
+}
+
+function applyRerankPreset(provider: "siliconflow" | "jina" | "cohere" | "ollama"): void {
+  saveNotice.value = "";
+  rerankTestResult.value = null;
+  rerankEnabled.value = true;
+  if (provider === "siliconflow") {
+    form.value.rerankBaseUrl = "https://api.siliconflow.cn/v1";
+    form.value.rerankModel = "BAAI/bge-reranker-v2-m3";
+  } else if (provider === "jina") {
+    form.value.rerankBaseUrl = "https://api.jina.ai/v1";
+    form.value.rerankModel = "jina-reranker-v2-base-multilingual";
+  } else if (provider === "cohere") {
+    form.value.rerankBaseUrl = "https://api.cohere.com/v2";
+    form.value.rerankModel = "rerank-v3.5";
+  } else {
+    form.value.rerankBaseUrl = "http://127.0.0.1:11434/v1";
+    form.value.rerankModel = "bge-reranker-v2-m3";
+  }
+  lastRerankModel.value = form.value.rerankModel;
+}
+
 function applyPreset(preset: "deepseek" | "openai" | "siliconflow" | "ollama"): void {
   saveNotice.value = "";
   llmTestResult.value = null;
@@ -119,6 +161,8 @@ function applyPreset(preset: "deepseek" | "openai" | "siliconflow" | "ollama"): 
     form.value.embeddingModel = "BAAI/bge-m3";
     form.value.rerankBaseUrl = "https://api.siliconflow.cn/v1";
     form.value.rerankModel = "BAAI/bge-reranker-v2-m3";
+    rerankEnabled.value = true;
+    lastRerankModel.value = form.value.rerankModel;
   } else {
     form.value.llmBaseUrl = "http://127.0.0.1:11434/v1";
     form.value.llmModel = "qwen2.5:7b";
@@ -126,6 +170,7 @@ function applyPreset(preset: "deepseek" | "openai" | "siliconflow" | "ollama"): 
     form.value.embeddingModel = "bge-m3";
     form.value.rerankBaseUrl = "";
     form.value.rerankModel = "";
+    rerankEnabled.value = false;
   }
 }
 
@@ -141,7 +186,7 @@ async function save(): Promise<void> {
     embeddingBaseUrl: form.value.embeddingBaseUrl.trim(),
     embeddingModel: form.value.embeddingModel.trim(),
     rerankBaseUrl: form.value.rerankBaseUrl.trim(),
-    rerankModel: form.value.rerankModel.trim(),
+    rerankModel: rerankEnabled.value ? form.value.rerankModel.trim() : "",
     rerankMinScore: form.value.rerankMinScore,
     retrievalTopK: Number(form.value.retrievalTopK),
     retrievalMinScore: Number(form.value.retrievalMinScore),
@@ -470,22 +515,49 @@ async function testRerank(): Promise<void> {
 
       <Card>
         <CardHeader class="pb-3">
-          <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <CardTitle class="text-base">重排模型（Reranker）</CardTitle>
               <CardDescription>对召回片段重新评分，最高分低于阈值时直接拒答。</CardDescription>
             </div>
-            <Badge :variant="current?.rerankConfigured ? 'secondary' : 'outline'">
-              {{ current?.rerankConfigured ? "已开启" : "未开启" }}
-            </Badge>
+            <div class="flex items-center gap-3">
+              <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium">
+                <input
+                  type="checkbox"
+                  class="size-4 accent-primary"
+                  :checked="rerankEnabled"
+                  @change="onRerankToggleChange"
+                />
+                <span>{{ rerankEnabled ? "已启用" : "已关闭" }}</span>
+              </label>
+              <Badge :variant="current?.rerankConfigured ? 'secondary' : 'outline'">
+                {{ current?.rerankConfigured ? "生效中" : "未生效" }}
+              </Badge>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 pt-2">
+            <span class="text-xs text-muted-foreground">快捷预设：</span>
+            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('siliconflow')">
+              硅基流动 bge-reranker-v2-m3
+            </Button>
+            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('jina')">
+              Jina AI
+            </Button>
+            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('cohere')">
+              Cohere
+            </Button>
+            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('ollama')">
+              本地 Ollama
+            </Button>
           </div>
         </CardHeader>
-        <CardContent class="grid gap-4">
+        <CardContent class="grid gap-4" :class="{ 'opacity-60': !rerankEnabled }">
           <div class="grid gap-1.5">
             <Label for="rerank-base-url">重排模型地址（留空沿用对话地址）</Label>
             <Input
               id="rerank-base-url"
               v-model="form.rerankBaseUrl"
+              :disabled="!rerankEnabled"
               placeholder="https://api.siliconflow.cn/v1"
             />
           </div>
@@ -496,7 +568,8 @@ async function testRerank(): Promise<void> {
               <Input
                 id="rerank-model"
                 v-model="form.rerankModel"
-                placeholder="BAAI/bge-reranker-v2-m3（留空关闭）"
+                :disabled="!rerankEnabled"
+                placeholder="BAAI/bge-reranker-v2-m3"
               />
             </div>
 
@@ -518,6 +591,7 @@ async function testRerank(): Promise<void> {
                 v-model="form.rerankApiKey"
                 type="password"
                 autocomplete="off"
+                :disabled="!rerankEnabled"
                 :placeholder="
                   current?.rerankApiKeySet && !clearRerankKey
                     ? '已保存 (' + current.rerankApiKeyMasked + ')，留空保持不变'
@@ -538,12 +612,18 @@ async function testRerank(): Promise<void> {
             <input
               id="rerank-min-score"
               v-model.number="form.rerankMinScore"
+              :disabled="!rerankEnabled"
               class="w-full accent-primary"
               type="range"
               min="0"
               max="1"
               step="0.01"
             />
+            <div class="flex justify-between text-[11px] text-muted-foreground">
+              <span>0.00 宽松召回</span>
+              <span>0.35 推荐平衡</span>
+              <span>0.70+ 严格拒答</span>
+            </div>
           </div>
 
           <div class="flex flex-wrap items-center gap-3">
@@ -551,7 +631,7 @@ async function testRerank(): Promise<void> {
               variant="outline"
               size="sm"
               type="button"
-              :disabled="testingRerank || !form.rerankModel.trim()"
+              :disabled="!rerankEnabled || testingRerank || !form.rerankModel.trim()"
               @click="testRerank"
             >
               <PlugZapIcon class="size-3.5" />

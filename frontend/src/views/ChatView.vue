@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { MenuIcon, SendIcon } from "@lucide/vue";
+import { MenuIcon, SendIcon, SparklesIcon } from "@lucide/vue";
 
 import CitationPanel from "@/components/CitationPanel.vue";
 import ConversationList from "@/components/ConversationList.vue";
@@ -23,8 +23,11 @@ const chatStore = useChatStore();
 
 const question = ref("");
 const selectedKbIds = ref<string[]>([]);
+const useRerank = ref(true);
 const historySheetOpen = ref(false);
 const messageListRef = ref<HTMLElement | null>(null);
+
+const rerankConfigured = computed(() => Boolean(kbStore.status?.rerankConfigured));
 
 const activeConversation = computed(
   () => chatStore.conversations.find((c) => c.id === chatStore.activeConversationId) ?? null,
@@ -81,7 +84,8 @@ async function handleSend(): Promise<void> {
   const text = question.value.trim();
   if (!text || chatStore.streaming) return;
   question.value = "";
-  await chatStore.sendQuestion(text, effectiveKbIds.value);
+  const rerankFlag = rerankConfigured.value ? useRerank.value : null;
+  await chatStore.sendQuestion(text, effectiveKbIds.value, rerankFlag);
 }
 
 function onInputKeydown(event: KeyboardEvent): void {
@@ -103,6 +107,14 @@ function handleMessageClick(event: MouseEvent): void {
 function startNewChat(): void {
   void chatStore.selectConversation("");
   historySheetOpen.value = false;
+}
+
+function onHeaderRerankClick(): void {
+  if (rerankConfigured.value) {
+    useRerank.value = !useRerank.value;
+  } else {
+    emit("openSettings");
+  }
 }
 </script>
 
@@ -145,9 +157,33 @@ function startNewChat(): void {
           </div>
         </div>
 
-        <Badge v-if="kbStore.status" variant="outline" class="shrink-0">
-          {{ kbStore.status.embeddingConfigured ? "混合检索" : "关键词检索" }}
-        </Badge>
+        <div v-if="kbStore.status" class="flex shrink-0 items-center gap-1.5">
+          <Badge variant="outline">
+            {{ kbStore.status.embeddingConfigured ? "混合检索" : "关键词检索" }}
+          </Badge>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors"
+            :class="
+              rerankConfigured && useRerank
+                ? 'border-primary/40 bg-primary/10 text-primary'
+                : 'border-border text-muted-foreground hover:text-foreground'
+            "
+            :title="rerankConfigured ? '点击切换本次对话是否启用 Reranker 精排' : '前往模型设置配置 Reranker'"
+            @click="onHeaderRerankClick"
+          >
+            <SparklesIcon class="size-3" />
+            <span>
+              {{
+                rerankConfigured
+                  ? useRerank
+                    ? "Reranker 开"
+                    : "Reranker 关"
+                  : "配置 Reranker"
+              }}
+            </span>
+          </button>
+        </div>
       </header>
 
       <div
@@ -232,24 +268,57 @@ function startNewChat(): void {
       </div>
 
       <div class="shrink-0 border-t bg-card px-4 py-3">
-        <div class="mx-auto flex w-full max-w-3xl items-end gap-2">
-          <Textarea
-            v-model="question"
-            rows="2"
-            placeholder="输入问题，Enter 发送 / Shift+Enter 换行..."
-            class="min-h-[44px] max-h-36 resize-none"
-            :disabled="chatStore.streaming"
-            @keydown="onInputKeydown"
-          />
-          <Button
-            type="button"
-            class="h-10 shrink-0"
-            :disabled="!question.trim() || chatStore.streaming || kbStore.kbs.length === 0"
-            @click="handleSend"
-          >
-            <SendIcon class="size-4" />
-            发送
-          </Button>
+        <div class="mx-auto flex w-full max-w-3xl flex-col gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div class="flex flex-wrap items-center gap-2">
+              <label
+                v-if="rerankConfigured"
+                class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 transition-colors"
+                :class="
+                  useRerank
+                    ? 'border-primary/40 bg-primary/5 text-foreground'
+                    : 'border-border bg-background text-muted-foreground'
+                "
+              >
+                <input
+                  v-model="useRerank"
+                  type="checkbox"
+                  class="accent-primary"
+                  :disabled="chatStore.streaming"
+                />
+                <span>启用 Reranker 精排</span>
+              </label>
+              <button
+                v-else
+                type="button"
+                class="inline-flex items-center gap-1 rounded-md border border-dashed px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground"
+                @click="emit('openSettings')"
+              >
+                <SparklesIcon class="size-3" />
+                <span>未启用 Reranker，点击前往配置</span>
+              </button>
+            </div>
+            <span class="hidden sm:inline">Enter 发送 · Shift+Enter 换行</span>
+          </div>
+          <div class="flex items-end gap-2">
+            <Textarea
+              v-model="question"
+              rows="2"
+              placeholder="输入问题，Enter 发送 / Shift+Enter 换行..."
+              class="min-h-[44px] max-h-36 resize-none"
+              :disabled="chatStore.streaming"
+              @keydown="onInputKeydown"
+            />
+            <Button
+              type="button"
+              class="h-10 shrink-0"
+              :disabled="!question.trim() || chatStore.streaming || kbStore.kbs.length === 0"
+              @click="handleSend"
+            >
+              <SendIcon class="size-4" />
+              发送
+            </Button>
+          </div>
         </div>
       </div>
     </div>

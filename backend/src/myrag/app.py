@@ -701,6 +701,7 @@ def create_app(
             request.app.state.llm_client,
             conv_id=conv_id,
             question=body.question.strip(),
+            use_rerank=body.use_rerank,
             reranker=request.app.state.reranker,
             vector_cache=request.app.state.vector_cache,
         )
@@ -716,6 +717,7 @@ def create_app(
                 request.app.state.llm_client,
                 conv_id=conv_id,
                 question=body.question.strip(),
+                use_rerank=body.use_rerank,
                 reranker=request.app.state.reranker,
                 vector_cache=request.app.state.vector_cache,
             ):

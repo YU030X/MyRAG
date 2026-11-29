@@ -113,10 +113,10 @@ export const api = {
     request<void>(`/api/conversations/${convId}`, { method: "DELETE" }),
   listMessages: (convId: string) =>
     request<MessageItem[]>(`/api/conversations/${convId}/messages`),
-  sendMessage: (convId: string, question: string) =>
+  sendMessage: (convId: string, question: string, useRerank?: boolean | null) =>
     request<MessageItem>(
       `/api/conversations/${convId}/messages`,
-      jsonInit("POST", { question }),
+      jsonInit("POST", useRerank == null ? { question } : { question, useRerank }),
     ),
 };
 
@@ -145,13 +145,15 @@ export async function askMessageStream(
   convId: string,
   question: string,
   callbacks: StreamCallbacks,
-  signal?: AbortSignal,
+  options?: { signal?: AbortSignal; useRerank?: boolean | null },
 ): Promise<void> {
+  const payload =
+    options?.useRerank == null ? { question } : { question, useRerank: options.useRerank };
   const response = await fetch(`/api/conversations/${convId}/messages/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question }),
-    signal,
+    body: JSON.stringify(payload),
+    signal: options?.signal,
   });
 
   if (!response.ok || !response.body) {

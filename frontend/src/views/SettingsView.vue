@@ -410,7 +410,7 @@ function presetChipClass(active: boolean): string {
             <Input
               id="llm-base-url"
               v-model="form.llmBaseUrl"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               placeholder="https://api.deepseek.com/v1"
             />
           </div>
@@ -420,7 +420,7 @@ function presetChipClass(active: boolean): string {
             <Input
               id="llm-model"
               v-model="form.llmModel"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               placeholder="deepseek-chat"
             />
           </div>
@@ -443,7 +443,7 @@ function presetChipClass(active: boolean): string {
               v-model="form.llmApiKey"
               type="password"
               autocomplete="off"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               :placeholder="
                 current?.llmApiKeySet && !clearLlmKey
                   ? '已保存 (' + current.llmApiKeyMasked + ')，留空保持不变'
@@ -534,7 +534,7 @@ function presetChipClass(active: boolean): string {
             <Input
               id="emb-base-url"
               v-model="form.embeddingBaseUrl"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               placeholder="https://api.siliconflow.cn/v1"
             />
           </div>
@@ -544,7 +544,7 @@ function presetChipClass(active: boolean): string {
             <Input
               id="emb-model"
               v-model="form.embeddingModel"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               placeholder="BAAI/bge-m3（留空关闭向量检索）"
             />
           </div>
@@ -567,7 +567,7 @@ function presetChipClass(active: boolean): string {
               v-model="form.embeddingApiKey"
               type="password"
               autocomplete="off"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               :placeholder="
                 current?.embeddingApiKeySet && !clearEmbeddingKey
                   ? '已保存 (' + current.embeddingApiKeyMasked + ')，留空保持不变'
@@ -690,7 +690,7 @@ function presetChipClass(active: boolean): string {
               id="rerank-base-url"
               v-model="form.rerankBaseUrl"
               :disabled="!rerankEnabled"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               placeholder="https://api.siliconflow.cn/v1"
             />
           </div>
@@ -701,7 +701,7 @@ function presetChipClass(active: boolean): string {
               id="rerank-model"
               v-model="form.rerankModel"
               :disabled="!rerankEnabled"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               placeholder="BAAI/bge-reranker-v2-m3"
             />
           </div>
@@ -725,7 +725,7 @@ function presetChipClass(active: boolean): string {
               type="password"
               autocomplete="off"
               :disabled="!rerankEnabled"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
               :placeholder="
                 current?.rerankApiKeySet && !clearRerankKey
                   ? '已保存 (' + current.rerankApiKeyMasked + ')，留空保持不变'
@@ -836,7 +836,7 @@ function presetChipClass(active: boolean): string {
               type="number"
               min="1"
               max="20"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
             />
           </div>
           <div class="grid gap-1.5">
@@ -848,7 +848,7 @@ function presetChipClass(active: boolean): string {
               step="0.05"
               min="0"
               max="1"
-              class="bg-background font-mono text-xs"
+              class="bg-secondary font-mono text-xs"
             />
           </div>
         </div>

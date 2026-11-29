@@ -252,7 +252,7 @@ onMounted(() => {
         >
           <button
             type="button"
-            class="flex w-[220px] flex-col gap-1.5 rounded-[11px] border bg-background px-2.5 py-2 text-left text-[11.5px] whitespace-nowrap transition-colors hover:border-[var(--hairline-strong)] hover:bg-secondary"
+            class="flex w-[220px] flex-col gap-1.5 rounded-[11px] border border-transparent bg-secondary px-2.5 py-2 text-left text-[11.5px] whitespace-nowrap transition-colors hover:border-[var(--hairline-strong)]"
             title="点击进入模型设置"
             @click="selectPage('settings')"
           >
@@ -434,15 +434,15 @@ onMounted(() => {
           </p>
           <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">Streamable HTTP（随 Web 主进程自动挂载）</div>
-            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">http://127.0.0.1:8000/mcp</pre>
+            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-secondary p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">http://127.0.0.1:8000/mcp</pre>
           </div>
           <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">stdio 本地直连</div>
-            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">uv run python -m myrag.mcp_server</pre>
+            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-secondary p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">uv run python -m myrag.mcp_server</pre>
           </div>
           <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">暴露工具与资源</div>
-            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-background p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words">Tools: list_knowledge_bases · list_documents · search_knowledge_base · get_chunk_context
+            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-secondary p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words">Tools: list_knowledge_bases · list_documents · search_knowledge_base · get_chunk_context
 Resource: myrag://kb/{kb_id}/doc/{doc_id}</pre>
           </div>
         </div>

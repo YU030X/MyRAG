@@ -59,7 +59,7 @@ watch(
       </Button>
     </div>
 
-    <div class="flex flex-col gap-1 border-b bg-background px-4 py-2.5 text-xs text-muted-foreground">
+    <div class="flex flex-col gap-1 border-b bg-secondary px-4 py-2.5 text-xs text-muted-foreground">
       <div class="break-all">定位：{{ locatorText }}</div>
       <a
         v-if="citation.locator.sourceUrl"
@@ -76,7 +76,7 @@ watch(
       <p class="text-[11.5px] text-muted-foreground">完整原文（核心支撑句已高亮）</p>
       <div
         :key="citation.citationId"
-        class="rounded-xl border border-l-[3px] border-l-foreground bg-background p-3.5 text-[13.5px] leading-7 break-words whitespace-pre-wrap text-foreground"
+        class="rounded-xl border border-l-[3px] border-l-foreground bg-secondary p-3.5 text-[13.5px] leading-7 break-words whitespace-pre-wrap text-foreground"
       >
         <template v-if="quoteParts"
           >{{ quoteParts.before

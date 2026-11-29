@@ -37,7 +37,7 @@
 :root {
   --radius: 0.625rem;
 
-  --background: #faf9f6;
+  --background: #fafafa;
   --chat-bg: #fcfcfc;
   --selected-pill: #efefef;
   --foreground: #171716;
@@ -51,7 +51,7 @@
   --secondary: #efefef;
   --secondary-foreground: #171716;
   --muted: #efefef;
-  --muted-foreground: #73716b;
+  --muted-foreground: #737373;
   --accent: #efefef;
   --accent-foreground: #171716;
   --destructive: #b91c1c;
@@ -61,7 +61,7 @@
 
   --send-idle-bg: #e5e5e5;
   --send-idle-ink: #181817;
-  --range-track: #e4e3de;
+  --range-track: #e5e5e5;
   --hairline-strong: rgba(23, 23, 22, 0.18);
   --mark-bg: #fef08a;
   --mark-ink: #422006;

@@ -6,83 +6,131 @@ import type { TraceStep } from "@/api/types";
 
 const props = defineProps<{ trace: TraceStep[]; live?: boolean }>();
 
-const stepLabels = {
+const stepLabels: Record<TraceStep["step"], string> = {
   rewrite: "问题改写",
   retrieval: "检索召回",
   rerank: "候选重排",
   generate: "答案生成",
 };
-const statusLabels = {
+
+const statusLabels: Record<TraceStep["status"], string> = {
   ok: "完成",
   skipped: "跳过",
   degraded: "降级",
   refused: "拒答",
 };
-const statusColors = {
-  ok: "text-emerald-700 dark:text-emerald-400",
-  skipped: "text-muted-foreground",
-  degraded: "text-amber-800 dark:text-amber-300",
-  refused: "text-destructive",
-};
 
 const rows = computed(() =>
-  Object.entries(stepLabels).map(([key, label]) => ({
+  (Object.entries(stepLabels) as [TraceStep["step"], string][]).map(([key, label]) => ({
     key,
     label,
     step: props.trace.find((item) => item.step === key),
   })),
 );
-const degraded = computed(() => props.trace.some((step) => step.status === "degraded"));
-const keywordOnly = computed(() =>
-  props.trace.some((step) => step.step === "retrieval" && step.detail.mode === "keyword"),
-);
+
+const totalMs = computed(() => props.trace.reduce((sum, s) => sum + (s.durationMs || 0), 0));
+const hasDegraded = computed(() => props.trace.some((s) => s.status === "degraded"));
+const hasRefused = computed(() => props.trace.some((s) => s.status === "refused"));
+const retrievalStep = computed(() => props.trace.find((s) => s.step === "retrieval"));
+const rerankStep = computed(() => props.trace.find((s) => s.step === "rerank"));
+const latestStep = computed(() => props.trace[props.trace.length - 1]);
+
+const modeLabel = computed(() => {
+  const mode = retrievalStep.value?.detail.mode;
+  const reranked = rerankStep.value && rerankStep.value.status === "ok";
+  if (mode === "keyword") return reranked ? "关键词+重排" : "纯关键词";
+  return reranked ? "混合+重排" : "混合 RRF";
+});
+
+const selectedCount = computed(() => {
+  const val = retrievalStep.value?.detail.selectedCount;
+  return typeof val === "number" ? val : 0;
+});
+
+const indicatorClass = computed(() => {
+  if (props.live) return "bg-foreground animate-pulse";
+  if (hasRefused.value) return "bg-red-600 dark:bg-red-400";
+  if (hasDegraded.value) return "bg-amber-600 dark:bg-amber-400";
+  return "bg-emerald-600 dark:bg-emerald-400";
+});
+
+function nodeDotClass(status?: TraceStep["status"]): string {
+  if (status === "ok") return "bg-emerald-600 dark:bg-emerald-400";
+  if (status === "degraded") return "bg-amber-600 dark:bg-amber-400";
+  if (status === "refused") return "bg-red-600 dark:bg-red-400";
+  return "bg-muted-foreground";
+}
 </script>
 
 <template>
-  <details :open="live" class="group rounded-md border bg-card text-xs">
-    <summary class="flex cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-2 font-medium">
-      <ChevronRightIcon class="size-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
-      <span>问答轨迹</span>
-      <span
-        v-if="degraded"
-        class="rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200"
-      >已降级</span>
-      <span
-        v-if="keywordOnly"
-        class="rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200"
-      >纯关键词模式</span>
+  <details :open="live" class="group text-xs">
+    <summary
+      class="inline-flex cursor-pointer list-none flex-wrap items-center gap-1.5 py-0.5 text-muted-foreground transition-colors hover:text-foreground [&::-webkit-details-marker]:hidden"
+    >
+      <span class="size-1.5 shrink-0 rounded-full" :class="indicatorClass" />
+      <template v-if="live">
+        <span>正在执行 · {{ latestStep ? stepLabels[latestStep.step] : "检索知识库" }}…</span>
+      </template>
+      <template v-else>
+        <span>已完成检索 · {{ modeLabel }}</span>
+        <span v-if="hasRefused" class="text-red-600 dark:text-red-400">· 证据不足已拒答</span>
+        <span v-else-if="hasDegraded" class="text-amber-700 dark:text-amber-400">
+          · 命中 {{ selectedCount }} 条 · 已降级
+        </span>
+        <span v-else>· 命中 {{ selectedCount }} 条</span>
+        <span class="font-mono tabular-nums">· {{ totalMs }}ms</span>
+      </template>
+      <ChevronRightIcon
+        class="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
+        aria-hidden="true"
+      />
     </summary>
 
-    <ol class="divide-y border-t px-3" :aria-live="live ? 'polite' : undefined">
-      <li v-for="{ key, label, step } in rows" :key="key" class="space-y-1 py-2">
-        <div class="flex flex-wrap items-center gap-x-2">
-          <span :class="step ? 'font-medium' : 'text-muted-foreground'">{{ label }}</span>
+    <ol
+      class="mt-2 ml-[3px] flex flex-col gap-2 border-l border-[var(--hairline-strong)] pl-4"
+      :aria-live="live ? 'polite' : undefined"
+    >
+      <li v-for="{ key, label, step } in rows" :key="key" class="relative space-y-0.5">
+        <span
+          class="absolute top-[5px] -left-[19px] size-[5px] rounded-full"
+          :class="nodeDotClass(step?.status)"
+        />
+        <div class="flex flex-wrap items-baseline gap-2">
+          <span class="font-medium text-foreground/85">{{ label }}</span>
           <template v-if="step">
-            <span :class="statusColors[step.status]">{{ statusLabels[step.status] }}</span>
-            <span class="ml-auto text-muted-foreground tabular-nums">{{ step.durationMs }} ms</span>
+            <span
+              class="text-[11px]"
+              :class="
+                step.status === 'degraded'
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : step.status === 'refused'
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-muted-foreground'
+              "
+            >
+              {{ statusLabels[step.status] }}
+            </span>
+            <span class="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
+              {{ step.durationMs }}ms
+            </span>
           </template>
-          <span v-else class="text-muted-foreground">等待中</span>
+          <span v-else class="text-[11px] text-muted-foreground">等待中</span>
         </div>
+
         <template v-if="step">
           <p class="text-muted-foreground">{{ step.summary }}</p>
-          <dl
-            v-if="step.step === 'rewrite' && step.status !== 'skipped'"
-            class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 wrap-break-word"
+          <p
+            v-if="step.step === 'rewrite' && step.status !== 'skipped' && step.detail.rewritten"
+            class="text-muted-foreground"
           >
-            <dt class="text-muted-foreground">原问题</dt>
-            <dd>{{ step.detail.original }}</dd>
-            <dt class="text-muted-foreground">检索问句</dt>
-            <dd>{{ step.detail.rewritten }}</dd>
-          </dl>
-          <p v-if="step.step === 'retrieval'">选入证据 {{ step.detail.selectedCount }} 条</p>
-          <p v-if="step.step === 'rerank' && step.status !== 'skipped'">
-            输入 {{ step.detail.inputCount }} 条<span
-              v-if="step.status !== 'degraded'"
-            > · 通过阈值 {{ step.detail.keptCount }} 条</span><span
-              v-if="step.detail.topScore != null"
-            > · 最高分 {{ step.detail.topScore }}</span>
+            检索问句：{{ step.detail.rewritten }}
           </p>
-          <p v-if="step.detail.degradedReason" class="text-muted-foreground">
+          <p v-if="step.step === 'rerank' && step.status !== 'skipped'" class="text-muted-foreground">
+            输入 {{ step.detail.inputCount }} 条<span v-if="step.status !== 'degraded'">
+              · 保留 {{ step.detail.keptCount }} 条</span
+            ><span v-if="step.detail.topScore != null"> · 最高分 {{ step.detail.topScore }}</span>
+          </p>
+          <p v-if="step.detail.degradedReason" class="text-amber-700 dark:text-amber-400">
             {{ step.detail.degradedReason }}
           </p>
         </template>

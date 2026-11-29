@@ -2,9 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { XIcon } from "@lucide/vue";
 
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
 import { formatLocatorText, type CitationItem } from "@/api/types";
 
 const props = defineProps<{
@@ -40,11 +38,15 @@ watch(
 </script>
 
 <template>
-  <div v-if="citation" class="flex min-w-0 flex-col gap-3">
-    <div class="flex items-start justify-between gap-2">
-      <div class="flex min-w-0 flex-wrap items-center gap-2">
-        <Badge variant="secondary">[{{ citation.displayLabel }}]</Badge>
-        <span class="min-w-0 break-all text-sm font-medium">{{ citation.documentTitle }}</span>
+  <div v-if="citation" class="flex h-full min-h-0 flex-col">
+    <div class="flex items-center justify-between gap-2 border-b px-4 py-3.5">
+      <div class="flex min-w-0 items-center gap-2">
+        <span
+          class="inline-flex shrink-0 items-center rounded bg-secondary px-1.5 py-0.5 font-mono text-[11px] font-medium"
+        >
+          [{{ citation.displayLabel }}]
+        </span>
+        <h3 class="truncate text-sm font-semibold">{{ citation.documentTitle }}</h3>
       </div>
       <Button
         variant="ghost"
@@ -57,37 +59,35 @@ watch(
       </Button>
     </div>
 
-    <dl class="grid grid-cols-[3.5rem_1fr] gap-y-1 text-xs">
-      <dt class="text-muted-foreground">定位</dt>
-      <dd class="min-w-0 break-all">{{ locatorText }}</dd>
-      <dt v-if="citation.locator.sourceUrl" class="text-muted-foreground">链接</dt>
-      <dd v-if="citation.locator.sourceUrl" class="min-w-0 break-all">
-        <a
-          :href="String(citation.locator.sourceUrl)"
-          target="_blank"
-          rel="noopener noreferrer nofollow"
-          class="text-primary underline"
-        >
-          {{ citation.locator.sourceUrl }}
-        </a>
-      </dd>
-    </dl>
+    <div class="flex flex-col gap-1 border-b bg-background px-4 py-2.5 text-xs text-muted-foreground">
+      <div class="break-all">定位：{{ locatorText }}</div>
+      <a
+        v-if="citation.locator.sourceUrl"
+        :href="String(citation.locator.sourceUrl)"
+        target="_blank"
+        rel="noopener noreferrer nofollow"
+        class="break-all text-foreground underline underline-offset-2"
+      >
+        {{ citation.locator.sourceUrl }}
+      </a>
+    </div>
 
-    <Separator />
-
-    <div class="flex min-w-0 flex-col gap-1.5">
-      <p class="text-xs text-muted-foreground">原文节选</p>
+    <div class="flex flex-1 flex-col gap-2.5 overflow-y-auto p-4">
+      <p class="text-[11.5px] text-muted-foreground">完整原文（核心支撑句已高亮）</p>
       <div
         :key="citation.citationId"
-        class="max-h-80 overflow-y-auto rounded-md border border-l-[3px] border-l-primary bg-secondary p-3 text-sm leading-6 break-words whitespace-pre-wrap text-foreground"
+        class="rounded-xl border border-l-[3px] border-l-foreground bg-background p-3.5 text-[13.5px] leading-7 break-words whitespace-pre-wrap text-foreground"
       >
-        <template v-if="quoteParts">{{ quoteParts.before }}<mark
-          ref="highlightMark"
-          class="rounded-sm bg-amber-200 text-amber-950"
-        >{{ quoteParts.highlight }}</mark>{{ quoteParts.after }}</template>
+        <template v-if="quoteParts"
+          >{{ quoteParts.before
+          }}<mark
+            ref="highlightMark"
+            class="rounded-xs bg-[var(--mark-bg)] px-0.5 text-[var(--mark-ink)]"
+            >{{ quoteParts.highlight }}</mark
+          >{{ quoteParts.after }}</template
+        >
         <template v-else>{{ citation.quote }}</template>
       </div>
     </div>
   </div>
-  <p v-else class="text-sm text-muted-foreground">点击回答中的 [1] 编号即可查看来源原文。</p>
 </template>

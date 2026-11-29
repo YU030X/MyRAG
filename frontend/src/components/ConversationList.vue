@@ -5,7 +5,6 @@ import {
   PencilLineIcon,
   PinIcon,
   PinOffIcon,
-  PlusIcon,
   Trash2Icon,
 } from "@lucide/vue";
 
@@ -32,6 +31,7 @@ import { Label } from "@/components/ui/label";
 defineProps<{
   conversations: ConversationItem[];
   activeId: string;
+  highlightActive?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -61,29 +61,32 @@ function submitRename(): void {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-col">
-    <div class="flex items-center justify-between border-b px-3 py-2.5">
-      <span class="text-xs font-medium text-muted-foreground">历史会话</span>
-      <Button variant="outline" size="sm" type="button" @click="emit('create')">
-        <PlusIcon class="size-3.5" />
-        新对话
-      </Button>
+  <div class="flex min-h-0 flex-1 flex-col gap-1.5">
+    <div class="flex items-center justify-between px-2 text-[11.5px] text-muted-foreground">
+      <span>最近对话</span>
+      <button
+        type="button"
+        class="rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+        @click="emit('create')"
+      >
+        + 新建
+      </button>
     </div>
 
-    <div class="flex-1 overflow-y-auto p-2">
-      <p v-if="conversations.length === 0" class="px-2 py-6 text-center text-xs text-muted-foreground">
-        暂无对话，直接在右侧提问即可开始。
+    <div class="flex-1 overflow-y-auto">
+      <p v-if="conversations.length === 0" class="px-2 py-4 text-xs text-muted-foreground">
+        暂无对话
       </p>
 
-      <div v-else class="flex flex-col gap-1">
+      <div v-else class="flex flex-col gap-0.5">
         <div
           v-for="conv in conversations"
           :key="conv.id"
-          class="group flex items-center gap-1 rounded-md px-2 py-1.5 text-sm transition-colors"
+          class="group flex items-center gap-1 rounded-[9px] px-2.5 py-1.5 text-[13px] transition-colors"
           :class="
-            conv.id === activeId
-              ? 'bg-secondary font-medium text-foreground'
-              : 'text-muted-foreground hover:bg-secondary/70 hover:text-foreground'
+            highlightActive && conv.id === activeId
+              ? 'bg-[var(--selected-pill)] font-medium text-foreground'
+              : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
           "
         >
           <button
@@ -91,7 +94,7 @@ function submitRename(): void {
             class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             @click="emit('select', conv.id)"
           >
-            <PinIcon v-if="conv.pinned" class="size-3 shrink-0 text-primary" />
+            <PinIcon v-if="conv.pinned" class="size-3 shrink-0 opacity-75" />
             <span class="truncate">{{ conv.title || "未命名对话" }}</span>
           </button>
 
@@ -101,7 +104,7 @@ function submitRename(): void {
                 variant="ghost"
                 size="icon-sm"
                 type="button"
-                class="size-6 shrink-0 opacity-70 group-hover:opacity-100"
+                class="size-6 shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
                 aria-label="会话操作"
               >
                 <EllipsisIcon class="size-3.5" />

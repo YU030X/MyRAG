@@ -1,18 +1,12 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
-/*
- * CiteMind 界面视觉合同（自 ui-demos 视觉审核稿沿用，数值未改）：
- * 页面 #FAFAFA / 卡片 #FFFFFF / 次级面 #F7F7F6 / 主文 #18181B / 次文 #71717A
- * 细边框 #E4E4E7 / 唯一强调 #2563EB（hover #1D4ED8）
- * 圆角：控件 6px、卡片 8px、弹窗 10px；无渐变、毛玻璃、重阴影与夸张图标。
- */
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-sans: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC",
-    "Hiragino Sans GB", sans-serif;
+  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-heading: var(--font-sans);
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --color-ring: var(--ring);
   --color-input: var(--input);
@@ -41,27 +35,67 @@
 }
 
 :root {
-  --radius: 0.5rem;
+  --radius: 0.625rem;
 
-  --background: #fafafa;
-  --foreground: #18181b;
+  --background: #faf9f6;
+  --chat-bg: #fcfcfc;
+  --selected-pill: #efefef;
+  --foreground: #171716;
   --card: #ffffff;
-  --card-foreground: #18181b;
+  --card-foreground: #171716;
   --popover: #ffffff;
-  --popover-foreground: #18181b;
-  --primary: #2563eb;
-  --primary-hover: #1d4ed8;
+  --popover-foreground: #171716;
+  --primary: #181817;
+  --primary-hover: #2f2f2c;
   --primary-foreground: #ffffff;
-  --secondary: #f7f7f6;
-  --secondary-foreground: #18181b;
-  --muted: #f7f7f6;
-  --muted-foreground: #71717a;
-  --accent: #f7f7f6;
-  --accent-foreground: #18181b;
-  --destructive: #18181b;
-  --border: #e4e4e7;
-  --input: #e4e4e7;
-  --ring: #2563eb;
+  --secondary: #f3f2ee;
+  --secondary-foreground: #171716;
+  --muted: #f3f2ee;
+  --muted-foreground: #73716b;
+  --accent: #f3f2ee;
+  --accent-foreground: #171716;
+  --destructive: #b91c1c;
+  --border: rgba(23, 23, 22, 0.1);
+  --input: rgba(23, 23, 22, 0.16);
+  --ring: rgba(23, 23, 22, 0.28);
+
+  --send-idle-bg: #e5e5e5;
+  --send-idle-ink: #181817;
+  --range-track: #e4e3de;
+  --hairline-strong: rgba(23, 23, 22, 0.18);
+  --mark-bg: #fef08a;
+  --mark-ink: #422006;
+}
+
+.dark {
+  --background: #121211;
+  --chat-bg: #141413;
+  --selected-pill: #262624;
+  --foreground: #f2f1ec;
+  --card: #191918;
+  --card-foreground: #f2f1ec;
+  --popover: #191918;
+  --popover-foreground: #f2f1ec;
+  --primary: #f2f1ec;
+  --primary-hover: #dcdad2;
+  --primary-foreground: #121211;
+  --secondary: #222220;
+  --secondary-foreground: #f2f1ec;
+  --muted: #222220;
+  --muted-foreground: #8f8d87;
+  --accent: #222220;
+  --accent-foreground: #f2f1ec;
+  --destructive: #f87171;
+  --border: rgba(242, 241, 236, 0.1);
+  --input: rgba(242, 241, 236, 0.17);
+  --ring: rgba(242, 241, 236, 0.28);
+
+  --send-idle-bg: #2b2b28;
+  --send-idle-ink: #f2f1ec;
+  --range-track: #30302c;
+  --hairline-strong: rgba(242, 241, 236, 0.2);
+  --mark-bg: rgba(250, 204, 21, 0.24);
+  --mark-ink: #fef9c3;
 }
 
 @layer base {
@@ -74,27 +108,193 @@
   }
 }
 
-/*
- * 视觉合同的收口：不改动 shadcn-vue 生成的组件源码，只在未分层规则里统一圆角、阴影与遮罩。
- * 故意不放进 @layer：分层规则优先级低于 Tailwind 的 utilities 层，无法覆盖组件自带的圆角与阴影工具类。
- */
+/* shadcn-vue surface refinements */
 [data-slot="card"] {
-  border-radius: 8px;
-  box-shadow: none;
+  border-radius: 11px;
+  box-shadow: 0 1px 2px rgba(23, 23, 22, 0.04);
 }
 
 [data-slot="dialog-content"],
 [data-slot="select-content"],
 [data-slot="dropdown-menu-content"] {
-  border-radius: 10px;
-  box-shadow: 0 8px 24px rgb(24 24 27 / 8%);
+  border-radius: 14px;
+  box-shadow: 0 18px 42px -14px rgba(23, 23, 22, 0.16);
 }
 
 [data-slot="sheet-content"] {
-  box-shadow: 0 8px 24px rgb(24 24 27 / 8%);
+  box-shadow: 0 18px 42px -14px rgba(23, 23, 22, 0.16);
 }
 
-[data-slot="dialog-overlay"],
-[data-slot="sheet-overlay"] {
-  backdrop-filter: none;
+/* Circular Send Button with 90° Counter-Clockwise Rotation */
+.composer-send-btn {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 9999px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  background-color: var(--send-idle-bg);
+  color: var(--send-idle-ink);
+  transition:
+    transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    background-color 200ms ease,
+    color 200ms ease;
+}
+
+.composer-send-btn svg {
+  width: 16px;
+  height: 16px;
+  transform: rotate(0deg);
+  transition: transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.composer-send-btn.is-ready {
+  background-color: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.composer-send-btn.is-ready svg {
+  transform: rotate(-90deg);
+}
+
+.composer-send-btn.is-ready:hover {
+  background-color: var(--primary-hover);
+}
+
+.composer-send-btn:disabled {
+  cursor: default;
+}
+
+/* Custom Calibrated Reranker Slider (16px thumb diameter => 8px radius) */
+.rerank-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.rerank-range:focus {
+  outline: none;
+}
+
+.rerank-range::-webkit-slider-runnable-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--range-track);
+}
+
+.rerank-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: var(--primary);
+  border: 2px solid var(--card);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  margin-top: -6px;
+  transition: transform 140ms ease;
+}
+
+.rerank-range:hover::-webkit-slider-thumb {
+  transform: scale(1.08);
+}
+
+.rerank-range::-moz-range-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--range-track);
+}
+
+.rerank-range::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: var(--primary);
+  border: 2px solid var(--card);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  transition: transform 140ms ease;
+}
+
+.rerank-range:hover::-moz-range-thumb {
+  transform: scale(1.08);
+}
+
+/* Pixel-Calibrated Ruler: left = calc(p% + (8px - p * 0.16px)) */
+.range-ruler {
+  position: relative;
+  width: 100%;
+  height: 30px;
+}
+
+.ruler-tick {
+  position: absolute;
+  top: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  transition: color 140ms;
+}
+
+button.ruler-tick:hover {
+  color: var(--foreground);
+}
+
+.ruler-tick-mark {
+  display: block;
+  width: 1px;
+  height: 7px;
+  background: var(--hairline-strong);
+  transition: background 140ms;
+}
+
+button.ruler-tick:hover .ruler-tick-mark {
+  background: var(--foreground);
+}
+
+.ruler-tick.tick-start {
+  left: calc(0% + 8px);
+  align-items: flex-start;
+}
+
+.ruler-tick.tick-start .ruler-tick-mark {
+  transform: translateX(-50%);
+}
+
+.ruler-tick.tick-start .ruler-tick-text {
+  transform: translateX(-8px);
+}
+
+.ruler-tick.tick-35 {
+  left: calc(35% + 2.4px);
+  transform: translateX(-50%);
+}
+
+.ruler-tick.tick-70 {
+  left: calc(70% - 3.2px);
+  transform: translateX(-50%);
+}
+
+.ruler-tick.tick-end {
+  left: calc(100% - 8px);
+  transform: translateX(-50%);
+  pointer-events: none;
 }

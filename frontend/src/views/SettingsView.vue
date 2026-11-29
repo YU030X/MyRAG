@@ -5,12 +5,9 @@ import { CheckCircle2Icon, PlugZapIcon, RotateCcwIcon, SaveIcon, XCircleIcon } f
 import { api } from "@/api/client";
 import type { ModelSettings, ModelSettingsUpdate, ModelTestResponse } from "@/api/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Separator } from "@/components/ui/separator";
 import { useKbStore } from "@/stores/kb";
 
 const kbStore = useKbStore();
@@ -27,6 +24,10 @@ const clearEmbeddingKey = ref(false);
 const clearRerankKey = ref(false);
 const rerankEnabled = ref(false);
 const lastRerankModel = ref("BAAI/bge-reranker-v2-m3");
+
+const activeLlmPreset = ref("");
+const activeEmbPreset = ref("");
+const activeRerankPreset = ref("");
 
 const testingLlm = ref(false);
 const llmTestResult = ref<ModelTestResponse | null>(null);
@@ -105,6 +106,39 @@ function clearSavedRerankKey(): void {
   form.value.rerankApiKey = "";
 }
 
+function applyLlmPreset(provider: "deepseek" | "siliconflow" | "openai" | "ollama"): void {
+  activeLlmPreset.value = provider;
+  llmTestResult.value = null;
+  if (provider === "deepseek") {
+    form.value.llmBaseUrl = "https://api.deepseek.com/v1";
+    form.value.llmModel = "deepseek-chat";
+  } else if (provider === "siliconflow") {
+    form.value.llmBaseUrl = "https://api.siliconflow.cn/v1";
+    form.value.llmModel = "deepseek-ai/DeepSeek-V3";
+  } else if (provider === "openai") {
+    form.value.llmBaseUrl = "https://api.openai.com/v1";
+    form.value.llmModel = "gpt-4o-mini";
+  } else {
+    form.value.llmBaseUrl = "http://127.0.0.1:11434/v1";
+    form.value.llmModel = "qwen2.5:7b";
+  }
+}
+
+function applyEmbPreset(provider: "siliconflow" | "openai" | "ollama"): void {
+  activeEmbPreset.value = provider;
+  embeddingTestResult.value = null;
+  if (provider === "siliconflow") {
+    form.value.embeddingBaseUrl = "https://api.siliconflow.cn/v1";
+    form.value.embeddingModel = "BAAI/bge-m3";
+  } else if (provider === "openai") {
+    form.value.embeddingBaseUrl = "https://api.openai.com/v1";
+    form.value.embeddingModel = "text-embedding-3-small";
+  } else {
+    form.value.embeddingBaseUrl = "http://127.0.0.1:11434/v1";
+    form.value.embeddingModel = "bge-m3";
+  }
+}
+
 function toggleRerankEnabled(enabled: boolean): void {
   rerankEnabled.value = enabled;
   rerankTestResult.value = null;
@@ -122,7 +156,7 @@ function onRerankToggleChange(event: Event): void {
 }
 
 function applyRerankPreset(provider: "siliconflow" | "jina" | "cohere" | "ollama"): void {
-  saveNotice.value = "";
+  activeRerankPreset.value = provider;
   rerankTestResult.value = null;
   rerankEnabled.value = true;
   if (provider === "siliconflow") {
@@ -141,37 +175,14 @@ function applyRerankPreset(provider: "siliconflow" | "jina" | "cohere" | "ollama
   lastRerankModel.value = form.value.rerankModel;
 }
 
-function applyPreset(preset: "deepseek" | "openai" | "siliconflow" | "ollama"): void {
-  saveNotice.value = "";
-  llmTestResult.value = null;
-  embeddingTestResult.value = null;
-  rerankTestResult.value = null;
-  if (preset === "deepseek") {
-    form.value.llmBaseUrl = "https://api.deepseek.com/v1";
-    form.value.llmModel = "deepseek-chat";
-  } else if (preset === "openai") {
-    form.value.llmBaseUrl = "https://api.openai.com/v1";
-    form.value.llmModel = "gpt-4o-mini";
-    form.value.embeddingBaseUrl = "https://api.openai.com/v1";
-    form.value.embeddingModel = "text-embedding-3-small";
-  } else if (preset === "siliconflow") {
-    form.value.llmBaseUrl = "https://api.siliconflow.cn/v1";
-    form.value.llmModel = "deepseek-ai/DeepSeek-V3";
-    form.value.embeddingBaseUrl = "https://api.siliconflow.cn/v1";
-    form.value.embeddingModel = "BAAI/bge-m3";
-    form.value.rerankBaseUrl = "https://api.siliconflow.cn/v1";
-    form.value.rerankModel = "BAAI/bge-reranker-v2-m3";
-    rerankEnabled.value = true;
-    lastRerankModel.value = form.value.rerankModel;
-  } else {
-    form.value.llmBaseUrl = "http://127.0.0.1:11434/v1";
-    form.value.llmModel = "qwen2.5:7b";
-    form.value.embeddingBaseUrl = "http://127.0.0.1:11434/v1";
-    form.value.embeddingModel = "bge-m3";
-    form.value.rerankBaseUrl = "";
-    form.value.rerankModel = "";
-    rerankEnabled.value = false;
-  }
+function snapRerankScore(value: number): void {
+  if (!rerankEnabled.value) return;
+  form.value.rerankMinScore = value;
+}
+
+function resetRetrievalDefaults(): void {
+  form.value.retrievalTopK = 6;
+  form.value.retrievalMinScore = 0.25;
 }
 
 async function save(): Promise<void> {
@@ -303,29 +314,26 @@ async function testRerank(): Promise<void> {
     testingRerank.value = false;
   }
 }
+
+function presetChipClass(active: boolean): string {
+  return active
+    ? "border-primary bg-primary text-primary-foreground"
+    : "border-[var(--hairline-strong)] bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground";
+}
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-4xl flex-col gap-5 p-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-semibold">模型设置</h1>
-        <p class="text-sm text-muted-foreground">
-          配置对话、向量与重排模型及检索参数，保存后立即生效。
-        </p>
-      </div>
-      <div class="flex flex-wrap gap-2">
-        <Button variant="outline" size="sm" type="button" @click="applyPreset('deepseek')">
-          DeepSeek
+  <div class="mx-auto flex w-full max-w-[820px] flex-col gap-5 px-8 pt-7 pb-12">
+    <div class="flex flex-wrap items-end justify-between gap-3">
+      <h1 class="text-2xl font-semibold tracking-tight">模型设置</h1>
+      <div class="flex items-center gap-2">
+        <Button variant="outline" size="sm" type="button" :disabled="saving" @click="load">
+          <RotateCcwIcon class="size-3.5" />
+          还原配置
         </Button>
-        <Button variant="outline" size="sm" type="button" @click="applyPreset('siliconflow')">
-          硅基流动
-        </Button>
-        <Button variant="outline" size="sm" type="button" @click="applyPreset('openai')">
-          OpenAI
-        </Button>
-        <Button variant="outline" size="sm" type="button" @click="applyPreset('ollama')">
-          本地 Ollama
+        <Button type="button" :disabled="saving" @click="save">
+          <SaveIcon class="size-4" />
+          {{ saving ? "保存中..." : "保存并应用" }}
         </Button>
       </div>
     </div>
@@ -341,335 +349,498 @@ async function testRerank(): Promise<void> {
     </Alert>
 
     <div v-if="!loading" class="flex flex-col gap-5">
-      <!-- Chat LLM Card -->
-      <Card>
-        <CardHeader class="pb-3">
-          <div class="flex items-center justify-between gap-2">
-            <div>
-              <CardTitle class="text-base">对话模型（OpenAI 兼容接口）</CardTitle>
-              <CardDescription>用于回答生成与流式输出。</CardDescription>
-            </div>
-            <Badge :variant="current?.llmConfigured ? 'secondary' : 'outline'">
-              {{ current?.llmConfigured ? "已就绪" : "未配置" }}
-            </Badge>
+      <!-- Card 1: Chat LLM -->
+      <section class="flex flex-col gap-4 rounded-[11px] border bg-card p-[22px] shadow-[0_1px_2px_rgba(23,23,22,0.04)]">
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <h2 class="text-[15.5px] font-semibold tracking-tight">对话模型（OpenAI 兼容接口）</h2>
+            <p class="mt-0.5 text-xs text-muted-foreground">用于回答生成、多轮追问改写与 SSE 流式输出。</p>
           </div>
-        </CardHeader>
-        <CardContent class="grid gap-4">
-          <div class="grid gap-1.5">
-            <Label for="llm-base-url">模型接口地址（Base URL）</Label>
+          <span
+            class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
+            :class="
+              current?.llmConfigured
+                ? 'bg-emerald-600/10 text-emerald-700 dark:text-emerald-400'
+                : 'bg-secondary text-muted-foreground'
+            "
+          >
+            {{ current?.llmConfigured ? "已就绪" : "未配置" }}
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="mr-0.5 text-xs text-muted-foreground">快捷预设</span>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeLlmPreset === 'deepseek')"
+            @click="applyLlmPreset('deepseek')"
+          >
+            DeepSeek
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeLlmPreset === 'siliconflow')"
+            @click="applyLlmPreset('siliconflow')"
+          >
+            硅基流动
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeLlmPreset === 'openai')"
+            @click="applyLlmPreset('openai')"
+          >
+            OpenAI
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeLlmPreset === 'ollama')"
+            @click="applyLlmPreset('ollama')"
+          >
+            本地 Ollama
+          </button>
+        </div>
+
+        <div class="grid gap-3.5 sm:grid-cols-2">
+          <div class="grid gap-1.5 sm:col-span-2">
+            <Label for="llm-base-url" class="text-xs text-muted-foreground">模型接口地址（Base URL）</Label>
             <Input
               id="llm-base-url"
               v-model="form.llmBaseUrl"
+              class="bg-background font-mono text-xs"
               placeholder="https://api.deepseek.com/v1"
             />
           </div>
 
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div class="grid gap-1.5">
-              <Label for="llm-model">模型名称</Label>
-              <Input id="llm-model" v-model="form.llmModel" placeholder="deepseek-chat" />
-            </div>
-
-            <div class="grid gap-1.5">
-              <div class="flex items-center justify-between">
-                <Label for="llm-api-key">API Key</Label>
-                <button
-                  v-if="current?.llmApiKeySet && !clearLlmKey"
-                  type="button"
-                  class="text-xs text-muted-foreground underline hover:text-foreground"
-                  @click="clearSavedLlmKey"
-                >
-                  清空已保存密钥
-                </button>
-                <span v-else-if="clearLlmKey" class="text-xs text-amber-600">保存后将清空</span>
-              </div>
-              <Input
-                id="llm-api-key"
-                v-model="form.llmApiKey"
-                type="password"
-                autocomplete="off"
-                :placeholder="
-                  current?.llmApiKeySet && !clearLlmKey
-                    ? '已保存 (' + current.llmApiKeyMasked + ')，留空保持不变'
-                    : 'sk-...（本地 Ollama 可留空）'
-                "
-                @input="clearLlmKey = false"
-              />
-            </div>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-3">
-            <Button
-              variant="outline"
-              size="sm"
-              type="button"
-              :disabled="testingLlm || !form.llmBaseUrl.trim() || !form.llmModel.trim()"
-              @click="testLlm"
-            >
-              <PlugZapIcon class="size-3.5" />
-              {{ testingLlm ? "测试中..." : "测试对话连接" }}
-            </Button>
-            <span
-              v-if="llmTestResult"
-              class="inline-flex items-center gap-1.5 text-xs"
-              :class="llmTestResult.ok ? 'text-emerald-600' : 'text-red-600'"
-            >
-              <CheckCircle2Icon v-if="llmTestResult.ok" class="size-3.5" />
-              <XCircleIcon v-else class="size-3.5" />
-              {{ llmTestResult.message }}
-            </span>
-          </div>
-        </CardContent>
-      </Card>
-
-      <!-- Embedding Card -->
-      <Card>
-        <CardHeader class="pb-3">
-          <div class="flex items-center justify-between gap-2">
-            <div>
-              <CardTitle class="text-base">向量模型（Embedding）</CardTitle>
-              <CardDescription>
-                留空模型名称将自动降级为 SQLite FTS5 纯关键词检索；配置后启用混合检索。
-              </CardDescription>
-            </div>
-            <Badge :variant="current?.embeddingConfigured ? 'secondary' : 'outline'">
-              {{ current?.embeddingConfigured ? "混合检索" : "纯关键词" }}
-            </Badge>
-          </div>
-        </CardHeader>
-        <CardContent class="grid gap-4">
           <div class="grid gap-1.5">
-            <Label for="emb-base-url">向量模型地址（Base URL，留空默认沿用对话地址）</Label>
+            <Label for="llm-model" class="text-xs text-muted-foreground">模型名称</Label>
             <Input
-              id="emb-base-url"
-              v-model="form.embeddingBaseUrl"
-              placeholder="例如 https://api.siliconflow.cn/v1 或 http://127.0.0.1:11434/v1"
+              id="llm-model"
+              v-model="form.llmModel"
+              class="bg-background font-mono text-xs"
+              placeholder="deepseek-chat"
             />
           </div>
 
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div class="grid gap-1.5">
-              <Label for="emb-model">向量模型名称</Label>
-              <Input
-                id="emb-model"
-                v-model="form.embeddingModel"
-                placeholder="例如 BAAI/bge-m3（留空关闭向量检索）"
-              />
-            </div>
-
-            <div class="grid gap-1.5">
-              <div class="flex items-center justify-between">
-                <Label for="emb-api-key">向量模型 API Key（留空沿用对话密钥）</Label>
-                <button
-                  v-if="current?.embeddingApiKeySet && !clearEmbeddingKey"
-                  type="button"
-                  class="text-xs text-muted-foreground underline hover:text-foreground"
-                  @click="clearSavedEmbeddingKey"
-                >
-                  清空独立密钥
-                </button>
-                <span v-else-if="clearEmbeddingKey" class="text-xs text-amber-600">保存后将清空</span>
-              </div>
-              <Input
-                id="emb-api-key"
-                v-model="form.embeddingApiKey"
-                type="password"
-                autocomplete="off"
-                :placeholder="
-                  current?.embeddingApiKeySet && !clearEmbeddingKey
-                    ? '已保存 (' + current.embeddingApiKeyMasked + ')，留空保持不变'
-                    : '留空则沿用上方对话模型密钥'
-                "
-                @input="clearEmbeddingKey = false"
-              />
-            </div>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-3">
-            <Button
-              variant="outline"
-              size="sm"
-              type="button"
-              :disabled="testingEmbedding || !form.embeddingModel.trim()"
-              @click="testEmbedding"
-            >
-              <PlugZapIcon class="size-3.5" />
-              {{ testingEmbedding ? "测试中..." : "测试向量连接" }}
-            </Button>
-            <span
-              v-if="embeddingTestResult"
-              class="inline-flex items-center gap-1.5 text-xs"
-              :class="embeddingTestResult.ok ? 'text-emerald-600' : 'text-red-600'"
-            >
-              <CheckCircle2Icon v-if="embeddingTestResult.ok" class="size-3.5" />
-              <XCircleIcon v-else class="size-3.5" />
-              {{ embeddingTestResult.message }}
-            </span>
-          </div>
-
-          <p class="text-xs text-muted-foreground">
-            提示：更换向量模型或首次启用向量检索后，可到「文档管理」对已有文档点击「重建索引」生成新向量。
-          </p>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader class="pb-3">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle class="text-base">重排模型（Reranker）</CardTitle>
-              <CardDescription>对召回片段重新评分，最高分低于阈值时直接拒答。</CardDescription>
-            </div>
-            <div class="flex items-center gap-3">
-              <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium">
-                <input
-                  type="checkbox"
-                  class="size-4 accent-primary"
-                  :checked="rerankEnabled"
-                  @change="onRerankToggleChange"
-                />
-                <span>{{ rerankEnabled ? "已启用" : "已关闭" }}</span>
-              </label>
-              <Badge :variant="current?.rerankConfigured ? 'secondary' : 'outline'">
-                {{ current?.rerankConfigured ? "生效中" : "未生效" }}
-              </Badge>
-            </div>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5 pt-2">
-            <span class="text-xs text-muted-foreground">快捷预设：</span>
-            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('siliconflow')">
-              硅基流动 bge-reranker-v2-m3
-            </Button>
-            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('jina')">
-              Jina AI
-            </Button>
-            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('cohere')">
-              Cohere
-            </Button>
-            <Button variant="outline" size="sm" type="button" class="h-7 px-2.5 text-xs" @click="applyRerankPreset('ollama')">
-              本地 Ollama
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent class="grid gap-4" :class="{ 'opacity-60': !rerankEnabled }">
           <div class="grid gap-1.5">
-            <Label for="rerank-base-url">重排模型地址（留空沿用对话地址）</Label>
+            <div class="flex items-center justify-between">
+              <Label for="llm-api-key" class="text-xs text-muted-foreground">API Key</Label>
+              <button
+                v-if="current?.llmApiKeySet && !clearLlmKey"
+                type="button"
+                class="text-xs text-muted-foreground underline hover:text-foreground"
+                @click="clearSavedLlmKey"
+              >
+                清空已保存密钥
+              </button>
+              <span v-else-if="clearLlmKey" class="text-xs text-amber-600">保存后将清空</span>
+            </div>
             <Input
-              id="rerank-base-url"
-              v-model="form.rerankBaseUrl"
-              :disabled="!rerankEnabled"
+              id="llm-api-key"
+              v-model="form.llmApiKey"
+              type="password"
+              autocomplete="off"
+              class="bg-background font-mono text-xs"
+              :placeholder="
+                current?.llmApiKeySet && !clearLlmKey
+                  ? '已保存 (' + current.llmApiKeyMasked + ')，留空保持不变'
+                  : 'sk-...（本地 Ollama 可留空）'
+              "
+              @input="clearLlmKey = false"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            :disabled="testingLlm || !form.llmBaseUrl.trim() || !form.llmModel.trim()"
+            @click="testLlm"
+          >
+            <PlugZapIcon class="size-3.5" />
+            {{ testingLlm ? "测试中..." : "测试对话连接" }}
+          </Button>
+          <span
+            v-if="llmTestResult"
+            class="inline-flex items-center gap-1.5 font-mono text-xs"
+            :class="llmTestResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'"
+          >
+            <CheckCircle2Icon v-if="llmTestResult.ok" class="size-3.5" />
+            <XCircleIcon v-else class="size-3.5" />
+            {{ llmTestResult.message }}
+          </span>
+        </div>
+      </section>
+
+      <!-- Card 2: Embedding -->
+      <section class="flex flex-col gap-4 rounded-[11px] border bg-card p-[22px] shadow-[0_1px_2px_rgba(23,23,22,0.04)]">
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <h2 class="text-[15.5px] font-semibold tracking-tight">向量模型（Embedding）</h2>
+            <p class="mt-0.5 text-xs text-muted-foreground">
+              留空模型名称将自动降级为 SQLite FTS5 纯关键词检索；更换模型后自动标记旧文档待重建。
+            </p>
+          </div>
+          <span
+            class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
+            :class="
+              current?.embeddingConfigured
+                ? 'bg-emerald-600/10 text-emerald-700 dark:text-emerald-400'
+                : 'bg-secondary text-muted-foreground'
+            "
+          >
+            {{ current?.embeddingConfigured ? "混合检索" : "纯关键词" }}
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="mr-0.5 text-xs text-muted-foreground">快捷预设</span>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeEmbPreset === 'siliconflow')"
+            @click="applyEmbPreset('siliconflow')"
+          >
+            硅基流动 · bge-m3
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeEmbPreset === 'openai')"
+            @click="applyEmbPreset('openai')"
+          >
+            OpenAI · text-embedding-3-small
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeEmbPreset === 'ollama')"
+            @click="applyEmbPreset('ollama')"
+          >
+            本地 Ollama · bge-m3
+          </button>
+        </div>
+
+        <div class="grid gap-3.5 sm:grid-cols-2">
+          <div class="grid gap-1.5 sm:col-span-2">
+            <Label for="emb-base-url" class="text-xs text-muted-foreground">
+              向量模型地址（Base URL，留空默认沿用对话地址）
+            </Label>
+            <Input
+              id="emb-base-url"
+              v-model="form.embeddingBaseUrl"
+              class="bg-background font-mono text-xs"
               placeholder="https://api.siliconflow.cn/v1"
             />
           </div>
 
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div class="grid gap-1.5">
-              <Label for="rerank-model">重排模型名称</Label>
-              <Input
-                id="rerank-model"
-                v-model="form.rerankModel"
-                :disabled="!rerankEnabled"
-                placeholder="BAAI/bge-reranker-v2-m3"
-              />
-            </div>
+          <div class="grid gap-1.5">
+            <Label for="emb-model" class="text-xs text-muted-foreground">向量模型名称</Label>
+            <Input
+              id="emb-model"
+              v-model="form.embeddingModel"
+              class="bg-background font-mono text-xs"
+              placeholder="BAAI/bge-m3（留空关闭向量检索）"
+            />
+          </div>
 
-            <div class="grid gap-1.5">
-              <div class="flex items-center justify-between gap-2">
-                <Label for="rerank-api-key">重排模型 API Key</Label>
-                <button
-                  v-if="current?.rerankApiKeySet && !clearRerankKey"
-                  type="button"
-                  class="text-xs text-muted-foreground underline hover:text-foreground"
-                  @click="clearSavedRerankKey"
-                >
-                  清空独立密钥
-                </button>
-                <span v-else-if="clearRerankKey" class="text-xs text-amber-600">保存后将清空</span>
-              </div>
-              <Input
-                id="rerank-api-key"
-                v-model="form.rerankApiKey"
-                type="password"
-                autocomplete="off"
-                :disabled="!rerankEnabled"
-                :placeholder="
-                  current?.rerankApiKeySet && !clearRerankKey
-                    ? '已保存 (' + current.rerankApiKeyMasked + ')，留空保持不变'
-                    : '留空则沿用对话模型密钥'
-                "
-                @input="clearRerankKey = false"
-              />
+          <div class="grid gap-1.5">
+            <div class="flex items-center justify-between">
+              <Label for="emb-api-key" class="text-xs text-muted-foreground">向量 API Key（留空沿用对话密钥）</Label>
+              <button
+                v-if="current?.embeddingApiKeySet && !clearEmbeddingKey"
+                type="button"
+                class="text-xs text-muted-foreground underline hover:text-foreground"
+                @click="clearSavedEmbeddingKey"
+              >
+                清空独立密钥
+              </button>
+              <span v-else-if="clearEmbeddingKey" class="text-xs text-amber-600">保存后将清空</span>
             </div>
+            <Input
+              id="emb-api-key"
+              v-model="form.embeddingApiKey"
+              type="password"
+              autocomplete="off"
+              class="bg-background font-mono text-xs"
+              :placeholder="
+                current?.embeddingApiKeySet && !clearEmbeddingKey
+                  ? '已保存 (' + current.embeddingApiKeyMasked + ')，留空保持不变'
+                  : '留空则沿用上方对话模型密钥'
+              "
+              @input="clearEmbeddingKey = false"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            :disabled="testingEmbedding || !form.embeddingModel.trim()"
+            @click="testEmbedding"
+          >
+            <PlugZapIcon class="size-3.5" />
+            {{ testingEmbedding ? "测试中..." : "测试向量连接" }}
+          </Button>
+          <span
+            v-if="embeddingTestResult"
+            class="inline-flex items-center gap-1.5 font-mono text-xs"
+            :class="embeddingTestResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'"
+          >
+            <CheckCircle2Icon v-if="embeddingTestResult.ok" class="size-3.5" />
+            <XCircleIcon v-else class="size-3.5" />
+            {{ embeddingTestResult.message }}
+          </span>
+        </div>
+      </section>
+
+      <!-- Card 3: Reranker -->
+      <section class="flex flex-col gap-4 rounded-[11px] border bg-card p-[22px] shadow-[0_1px_2px_rgba(23,23,22,0.04)]">
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <div class="flex items-center gap-2">
+              <h2 class="text-[15.5px] font-semibold tracking-tight">重排模型（Reranker）</h2>
+              <span
+                class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                :class="
+                  current?.rerankConfigured
+                    ? 'bg-emerald-600/10 text-emerald-700 dark:text-emerald-400'
+                    : 'bg-secondary text-muted-foreground'
+                "
+              >
+                {{ current?.rerankConfigured ? "已启用" : "已关闭" }}
+              </span>
+            </div>
+            <p class="mt-0.5 text-xs text-muted-foreground">
+              对召回片段重新评分，最高分低于置信阈值时直接拒答；接口异常时自动降级回退 RRF。
+            </p>
+          </div>
+
+          <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 select-none">
+            <input
+              type="checkbox"
+              class="peer sr-only"
+              :checked="rerankEnabled"
+              @change="onRerankToggleChange"
+            />
+            <span
+              class="inline-flex h-[18px] w-8 items-center rounded-full border border-[var(--hairline-strong)] bg-secondary p-0.5 transition-colors peer-checked:border-primary peer-checked:bg-primary"
+            >
+              <span
+                class="size-3 rounded-full bg-muted-foreground transition-transform"
+                :class="rerankEnabled ? 'translate-x-3.5 bg-primary-foreground' : ''"
+              />
+            </span>
+            <span class="text-xs text-muted-foreground">{{ rerankEnabled ? "开启" : "关闭" }}</span>
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="mr-0.5 text-xs text-muted-foreground">快捷预设</span>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeRerankPreset === 'siliconflow')"
+            @click="applyRerankPreset('siliconflow')"
+          >
+            硅基流动 · bge-reranker-v2-m3
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeRerankPreset === 'jina')"
+            @click="applyRerankPreset('jina')"
+          >
+            Jina AI
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeRerankPreset === 'cohere')"
+            @click="applyRerankPreset('cohere')"
+          >
+            Cohere
+          </button>
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-xs transition-colors"
+            :class="presetChipClass(activeRerankPreset === 'ollama')"
+            @click="applyRerankPreset('ollama')"
+          >
+            本地 Ollama
+          </button>
+        </div>
+
+        <div
+          class="grid gap-3.5 transition-opacity sm:grid-cols-2"
+          :class="rerankEnabled ? '' : 'pointer-events-none opacity-45'"
+        >
+          <div class="grid gap-1.5 sm:col-span-2">
+            <Label for="rerank-base-url" class="text-xs text-muted-foreground">
+              重排接口地址（Base URL，留空沿用对话地址）
+            </Label>
+            <Input
+              id="rerank-base-url"
+              v-model="form.rerankBaseUrl"
+              :disabled="!rerankEnabled"
+              class="bg-background font-mono text-xs"
+              placeholder="https://api.siliconflow.cn/v1"
+            />
+          </div>
+
+          <div class="grid gap-1.5">
+            <Label for="rerank-model" class="text-xs text-muted-foreground">重排模型名称</Label>
+            <Input
+              id="rerank-model"
+              v-model="form.rerankModel"
+              :disabled="!rerankEnabled"
+              class="bg-background font-mono text-xs"
+              placeholder="BAAI/bge-reranker-v2-m3"
+            />
           </div>
 
           <div class="grid gap-1.5">
             <div class="flex items-center justify-between gap-2">
-              <Label for="rerank-min-score">重排置信度阈值</Label>
-              <output for="rerank-min-score" class="text-sm tabular-nums">
+              <Label for="rerank-api-key" class="text-xs text-muted-foreground">API Key（留空沿用对话密钥）</Label>
+              <button
+                v-if="current?.rerankApiKeySet && !clearRerankKey"
+                type="button"
+                class="text-xs text-muted-foreground underline hover:text-foreground"
+                @click="clearSavedRerankKey"
+              >
+                清空独立密钥
+              </button>
+              <span v-else-if="clearRerankKey" class="text-xs text-amber-600">保存后将清空</span>
+            </div>
+            <Input
+              id="rerank-api-key"
+              v-model="form.rerankApiKey"
+              type="password"
+              autocomplete="off"
+              :disabled="!rerankEnabled"
+              class="bg-background font-mono text-xs"
+              :placeholder="
+                current?.rerankApiKeySet && !clearRerankKey
+                  ? '已保存 (' + current.rerankApiKeyMasked + ')，留空保持不变'
+                  : '留空则沿用对话模型密钥'
+              "
+              @input="clearRerankKey = false"
+            />
+          </div>
+
+          <div class="grid gap-1.5 sm:col-span-2">
+            <div class="flex items-center justify-between gap-2">
+              <Label for="rerank-min-score" class="text-xs text-muted-foreground">
+                拒答置信度阈值（低于该分直接拒答）
+              </Label>
+              <output for="rerank-min-score" class="font-mono text-[13px] font-semibold tabular-nums">
                 {{ form.rerankMinScore.toFixed(2) }}
               </output>
             </div>
-            <input
-              id="rerank-min-score"
-              v-model.number="form.rerankMinScore"
-              :disabled="!rerankEnabled"
-              class="w-full accent-primary"
-              type="range"
-              min="0"
-              max="1"
-              step="0.01"
-            />
-            <div class="flex justify-between text-[11px] text-muted-foreground">
-              <span>0.00 宽松召回</span>
-              <span>0.35 推荐平衡</span>
-              <span>0.70+ 严格拒答</span>
+
+            <div class="flex flex-col gap-1.5 pt-0.5">
+              <input
+                id="rerank-min-score"
+                v-model.number="form.rerankMinScore"
+                :disabled="!rerankEnabled"
+                class="rerank-range"
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+              />
+              <div class="range-ruler" aria-label="置信度参考刻度">
+                <button
+                  type="button"
+                  class="ruler-tick tick-start"
+                  @click="snapRerankScore(0)"
+                >
+                  <span class="ruler-tick-mark" />
+                  <span class="ruler-tick-text"><span class="font-mono">0.00</span> 宽松召回</span>
+                </button>
+                <button
+                  type="button"
+                  class="ruler-tick tick-35"
+                  @click="snapRerankScore(0.35)"
+                >
+                  <span class="ruler-tick-mark" />
+                  <span class="ruler-tick-text"><span class="font-mono">0.35</span> 推荐平衡</span>
+                </button>
+                <button
+                  type="button"
+                  class="ruler-tick tick-70"
+                  @click="snapRerankScore(0.7)"
+                >
+                  <span class="ruler-tick-mark" />
+                  <span class="ruler-tick-text"><span class="font-mono">0.70+</span> 严格拒答</span>
+                </button>
+                <span class="ruler-tick tick-end" aria-hidden="true">
+                  <span class="ruler-tick-mark" />
+                </span>
+              </div>
             </div>
           </div>
+        </div>
 
-          <div class="flex flex-wrap items-center gap-3">
-            <Button
-              variant="outline"
-              size="sm"
-              type="button"
-              :disabled="!rerankEnabled || testingRerank || !form.rerankModel.trim()"
-              @click="testRerank"
-            >
-              <PlugZapIcon class="size-3.5" />
-              {{ testingRerank ? "测试中..." : "测试重排连接" }}
-            </Button>
-            <span
-              v-if="rerankTestResult"
-              class="inline-flex items-center gap-1.5 text-xs"
-              :class="rerankTestResult.ok ? 'text-emerald-600' : 'text-red-600'"
-              role="status"
-            >
-              <CheckCircle2Icon v-if="rerankTestResult.ok" class="size-3.5" />
-              <XCircleIcon v-else class="size-3.5" />
-              {{ rerankTestResult.message }}
-            </span>
+        <div class="flex flex-wrap items-center gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            :disabled="!rerankEnabled || testingRerank || !form.rerankModel.trim()"
+            @click="testRerank"
+          >
+            <PlugZapIcon class="size-3.5" />
+            {{ testingRerank ? "测试中..." : "测试重排连接" }}
+          </Button>
+          <span
+            v-if="rerankTestResult"
+            class="inline-flex items-center gap-1.5 font-mono text-xs"
+            :class="rerankTestResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'"
+            role="status"
+          >
+            <CheckCircle2Icon v-if="rerankTestResult.ok" class="size-3.5" />
+            <XCircleIcon v-else class="size-3.5" />
+            {{ rerankTestResult.message }}
+          </span>
+        </div>
+      </section>
+
+      <!-- Card 4: Retrieval Parameters -->
+      <section class="flex flex-col gap-4 rounded-[11px] border bg-card p-[22px] shadow-[0_1px_2px_rgba(23,23,22,0.04)]">
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <h2 class="text-[15.5px] font-semibold tracking-tight">检索参数</h2>
+            <p class="mt-0.5 text-xs text-muted-foreground">
+              控制双路召回的候选数量、向量相似度底线与上下文映射策略。
+            </p>
           </div>
-        </CardContent>
-      </Card>
+          <span class="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            即时生效
+          </span>
+        </div>
 
-      <!-- Retrieval Tuning -->
-      <Card>
-        <CardHeader class="pb-3">
-          <CardTitle class="text-base">检索参数</CardTitle>
-          <CardDescription>控制单次问答选入的证据数量与向量相似度最低门槛。</CardDescription>
-        </CardHeader>
-        <CardContent class="grid gap-4 sm:grid-cols-2">
+        <div class="grid gap-3.5 sm:grid-cols-2">
           <div class="grid gap-1.5">
-            <Label for="top-k">返回证据片段数（1 – 20）</Label>
+            <Label for="top-k" class="text-xs text-muted-foreground">默认返回切片数（Top-K，1–20）</Label>
             <Input
               id="top-k"
               v-model.number="form.retrievalTopK"
               type="number"
               min="1"
               max="20"
+              class="bg-background font-mono text-xs"
             />
           </div>
           <div class="grid gap-1.5">
-            <Label for="min-score">向量相似度最低阈值（0.0 – 1.0）</Label>
+            <Label for="min-score" class="text-xs text-muted-foreground">向量最小相似度（0.00–1.00）</Label>
             <Input
               id="min-score"
               v-model.number="form.retrievalMinScore"
@@ -677,23 +848,18 @@ async function testRerank(): Promise<void> {
               step="0.05"
               min="0"
               max="1"
+              class="bg-background font-mono text-xs"
             />
           </div>
-        </CardContent>
-      </Card>
+        </div>
 
-      <Separator />
-
-      <div class="flex items-center justify-end gap-2">
-        <Button variant="outline" type="button" :disabled="saving" @click="load">
-          <RotateCcwIcon class="size-4" />
-          还原当前配置
-        </Button>
-        <Button type="button" :disabled="saving" @click="save">
-          <SaveIcon class="size-4" />
-          {{ saving ? "保存中..." : "保存并应用" }}
-        </Button>
-      </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <Button variant="outline" size="sm" type="button" @click="resetRetrievalDefaults">
+            恢复默认参数
+          </Button>
+          <span class="text-xs text-muted-foreground">保存后立即应用于后续问答与 MCP 检索</span>
+        </div>
+      </section>
     </div>
   </div>
 </template>

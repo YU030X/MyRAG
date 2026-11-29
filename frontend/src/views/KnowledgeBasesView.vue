@@ -1,8 +1,7 @@
 <script setup lang="ts">
+import { storeToRefs } from "pinia";
 import { computed, ref } from "vue";
 import {
-  FileTextIcon,
-  MessageSquareIcon,
   PencilLineIcon,
   PlusIcon,
   SearchIcon,
@@ -11,16 +10,7 @@ import {
 
 import type { KnowledgeBase } from "@/api/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -33,6 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useChatStore } from "@/stores/chat";
+import { useDocumentsStore } from "@/stores/documents";
 import { useKbStore } from "@/stores/kb";
 
 const emit = defineEmits<{
@@ -42,12 +33,16 @@ const emit = defineEmits<{
 
 const kbStore = useKbStore();
 const chatStore = useChatStore();
+const docStore = useDocumentsStore();
+const { kbs, loading, error: kbError } = storeToRefs(kbStore);
 
 const filterText = ref("");
+const draggingKbId = ref("");
+
 const filteredKbs = computed(() => {
   const q = filterText.value.trim().toLowerCase();
-  if (!q) return kbStore.kbs;
-  return kbStore.kbs.filter(
+  if (!q) return kbs.value;
+  return kbs.value.filter(
     (kb) =>
       kb.name.toLowerCase().includes(q) || kb.description.toLowerCase().includes(q),
   );
@@ -101,6 +96,10 @@ async function submitForm(): Promise<void> {
 const deleteTarget = ref<KnowledgeBase | null>(null);
 const deleting = ref(false);
 
+function onDeleteOpenChange(open: boolean): void {
+  if (!open) deleteTarget.value = null;
+}
+
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value || deleting.value) return;
   deleting.value = true;
@@ -122,89 +121,128 @@ async function goChat(kb: KnowledgeBase): Promise<void> {
   await chatStore.createConversation([kb.id]);
   emit("openChat");
 }
+
+function onCardDragOver(kbId: string): void {
+  draggingKbId.value = kbId;
+}
+
+function onCardDragLeave(event: DragEvent, kbId: string): void {
+  const currentTarget = event.currentTarget as HTMLElement | null;
+  if (currentTarget && !currentTarget.contains(event.relatedTarget as Node | null)) {
+    if (draggingKbId.value === kbId) draggingKbId.value = "";
+  }
+}
+
+function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
+  draggingKbId.value = "";
+  const files = Array.from(event.dataTransfer?.files ?? []);
+  if (files.length === 0) return;
+  kbStore.selectKb(kb.id);
+  emit("openDocuments");
+  void docStore.uploadFiles(kb.id, files);
+}
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-6xl flex-col gap-5 p-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-semibold">知识库</h1>
-        <p class="text-sm text-muted-foreground">按主题组织你的本地文档与网页资料。</p>
-      </div>
+  <div class="mx-auto flex w-full max-w-[1020px] flex-col gap-5 px-8 pt-7 pb-12">
+    <div class="flex flex-wrap items-end justify-between gap-3">
+      <h1 class="text-2xl font-semibold tracking-tight">知识库</h1>
       <Button type="button" @click="openCreate">
         <PlusIcon class="size-4" />
         新建知识库
       </Button>
     </div>
 
-    <div class="relative max-w-sm">
-      <SearchIcon class="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
-      <Input v-model="filterText" placeholder="搜索知识库名称或说明..." class="pl-9" />
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="relative w-full max-w-xs">
+        <SearchIcon class="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+        <Input v-model="filterText" placeholder="搜索知识库名称或说明..." class="bg-card pl-9" />
+      </div>
+      <span class="text-xs text-muted-foreground">提示：直接拖入本地文件到卡片即可快速解析入库</span>
     </div>
 
-    <Alert v-if="kbStore.error" variant="destructive">
-      <AlertDescription>{{ kbStore.error }}</AlertDescription>
+    <Alert v-if="kbError" variant="destructive">
+      <AlertDescription>{{ kbError }}</AlertDescription>
     </Alert>
 
     <div
-      v-if="filteredKbs.length === 0 && !kbStore.loading"
-      class="rounded-lg border border-dashed bg-card p-10 text-center"
+      v-if="filteredKbs.length === 0 && !loading"
+      class="rounded-xl border border-dashed bg-card p-10 text-center"
     >
       <p class="text-sm text-muted-foreground">
-        {{ kbStore.kbs.length === 0 ? "还没有知识库，点击右上角「新建知识库」开始。" : "没有匹配的知识库。" }}
+        {{ kbs.length === 0 ? "还没有知识库，点击右上角「新建知识库」开始。" : "没有匹配的知识库。" }}
       </p>
     </div>
 
     <div v-else class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      <Card v-for="kb in filteredKbs" :key="kb.id" class="flex flex-col justify-between">
-        <CardHeader class="pb-3">
-          <div class="flex items-start justify-between gap-2">
-            <CardTitle class="text-base">{{ kb.name }}</CardTitle>
-            <div class="flex shrink-0 gap-1">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                type="button"
-                title="编辑知识库"
-                @click="openEdit(kb)"
-              >
-                <PencilLineIcon class="size-3.5" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                type="button"
-                title="删除知识库"
-                class="text-red-600 hover:text-red-700"
-                @click="deleteTarget = kb"
-              >
-                <Trash2Icon class="size-3.5" />
-              </Button>
-            </div>
-          </div>
-          <CardDescription class="line-clamp-2 min-h-[2.5rem]">
-            {{ kb.description || "暂无说明" }}
-          </CardDescription>
-        </CardHeader>
+      <article
+        v-for="kb in filteredKbs"
+        :key="kb.id"
+        class="relative flex flex-col gap-3 rounded-[11px] border bg-card p-[18px] shadow-[0_1px_2px_rgba(23,23,22,0.04)] transition-all hover:border-[var(--hairline-strong)] hover:shadow-md"
+        :class="draggingKbId === kb.id ? 'border-dashed border-foreground bg-secondary -translate-y-0.5' : ''"
+        @dragover.prevent="onCardDragOver(kb.id)"
+        @dragleave="onCardDragLeave($event, kb.id)"
+        @drop.prevent="onCardDrop($event, kb)"
+      >
+        <div
+          v-if="draggingKbId === kb.id"
+          class="pointer-events-none absolute inset-0 z-10 grid place-items-center rounded-[11px] bg-card/90 p-4 text-center text-sm font-semibold text-foreground"
+        >
+          松开文件，直接上传至「{{ kb.name }}」
+        </div>
 
-        <CardContent class="pb-3">
-          <div class="flex flex-wrap gap-2">
-            <Badge variant="secondary">{{ kb.documentCount }} 篇文档</Badge>
-            <Badge variant="outline">{{ kb.chunkCount }} 个切片</Badge>
+        <div class="flex items-start justify-between gap-2">
+          <h3
+            class="cursor-pointer text-[15.5px] font-semibold tracking-tight hover:underline hover:underline-offset-4"
+            @click="goDocuments(kb)"
+          >
+            {{ kb.name }}
+          </h3>
+          <div class="flex shrink-0 gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              type="button"
+              title="编辑知识库"
+              @click="openEdit(kb)"
+            >
+              <PencilLineIcon class="size-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              type="button"
+              title="删除知识库"
+              class="text-muted-foreground hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+              @click="deleteTarget = kb"
+            >
+              <Trash2Icon class="size-3.5" />
+            </Button>
           </div>
-        </CardContent>
+        </div>
 
-        <CardFooter class="gap-2 border-t pt-3">
-          <Button variant="outline" size="sm" type="button" class="flex-1" @click="goDocuments(kb)">
-            <FileTextIcon class="size-3.5" />
+        <p class="line-clamp-2 min-h-[2.5rem] text-[13px] leading-relaxed text-muted-foreground">
+          {{ kb.description || "暂无说明" }}
+        </p>
+
+        <div class="flex flex-wrap gap-1.5">
+          <span class="rounded-md bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+            {{ kb.documentCount }} 篇文档
+          </span>
+          <span class="rounded-md bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+            {{ kb.chunkCount }} 个切片
+          </span>
+        </div>
+
+        <div class="mt-auto grid grid-cols-2 gap-2 border-t pt-3">
+          <Button variant="outline" size="sm" type="button" @click="goDocuments(kb)">
             管理文档
           </Button>
-          <Button size="sm" type="button" class="flex-1" @click="goChat(kb)">
-            <MessageSquareIcon class="size-3.5" />
+          <Button size="sm" type="button" @click="goChat(kb)">
             开始问答
           </Button>
-        </CardFooter>
-      </Card>
+        </div>
+      </article>
     </div>
 
     <Dialog v-model:open="dialogOpen">
@@ -235,7 +273,7 @@ async function goChat(kb: KnowledgeBase): Promise<void> {
       </DialogContent>
     </Dialog>
 
-    <Dialog :open="deleteTarget !== null" @update:open="(v) => { if (!v) deleteTarget = null; }">
+    <Dialog :open="deleteTarget !== null" @update:open="onDeleteOpenChange">
       <DialogContent>
         <DialogHeader>
           <DialogTitle>删除知识库</DialogTitle>

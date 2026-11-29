@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import {
   DownloadIcon,
   EyeIcon,
@@ -38,8 +38,17 @@ import { useKbStore } from "@/stores/kb";
 
 const kbStore = useKbStore();
 const docStore = useDocumentsStore();
-const { documents, uploading, task, taskRunning, error: docError, searchQuery, previewDoc, previewChunks } =
-  storeToRefs(docStore);
+const { kbs, activeKbId } = storeToRefs(kbStore);
+const {
+  documents,
+  uploading,
+  task,
+  taskRunning,
+  error: docError,
+  searchQuery,
+  previewDoc,
+  previewChunks,
+} = storeToRefs(docStore);
 
 const statusLabels: Record<DocumentItem["status"], string> = {
   READY: "已就绪",
@@ -47,6 +56,13 @@ const statusLabels: Record<DocumentItem["status"], string> = {
   STALE: "待重建",
   FAILED: "失败",
 };
+
+const activeKb = computed(() => kbs.value.find((k) => k.id === activeKbId.value) ?? null);
+
+const taskPct = computed(() => {
+  if (!task.value || task.value.total <= 0) return 0;
+  return Math.round((task.value.completed / task.value.total) * 100);
+});
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dragging = ref(false);
@@ -58,24 +74,25 @@ const webTitle = ref("");
 const webError = ref("");
 
 async function refreshCurrentKb(): Promise<void> {
-  await docStore.loadDocuments(kbStore.activeKbId);
+  await docStore.loadDocuments(activeKbId.value);
 }
 
-watch(() => kbStore.activeKbId, refreshCurrentKb, { immediate: true });
+watch(activeKbId, refreshCurrentKb, { immediate: true });
 
 function triggerPicker(): void {
   fileInputRef.value?.click();
 }
 
 async function handleFiles(files: FileList | null): Promise<void> {
-  if (!files?.length || !kbStore.activeKbId || taskRunning.value) return;
+  if (!files?.length || !activeKbId.value || taskRunning.value) return;
   actionNotice.value = "";
-  await docStore.uploadFiles(kbStore.activeKbId, Array.from(files));
+  await docStore.uploadFiles(activeKbId.value, Array.from(files));
 }
 
 async function handleReindexKb(): Promise<void> {
+  if (!activeKbId.value) return;
   actionNotice.value = "";
-  await docStore.reindexKb(kbStore.activeKbId);
+  await docStore.reindexKb(activeKbId.value);
 }
 
 function onFileChange(event: Event): void {
@@ -90,10 +107,10 @@ function onDrop(event: DragEvent): void {
 }
 
 async function submitWebImport(): Promise<void> {
-  if (!kbStore.activeKbId || !webUrl.value.trim()) return;
+  if (!activeKbId.value || !webUrl.value.trim()) return;
   webError.value = "";
   try {
-    const doc = await docStore.importWebUrl(kbStore.activeKbId, webUrl.value, webTitle.value);
+    const doc = await docStore.importWebUrl(activeKbId.value, webUrl.value, webTitle.value);
     webOpen.value = false;
     webUrl.value = "";
     webTitle.value = "";
@@ -120,26 +137,33 @@ function onPreviewOpenChange(open: boolean): void {
     docStore.closeChunksPreview();
   }
 }
+
+function statusPillClass(status: DocumentItem["status"]): string {
+  if (status === "READY") return "bg-emerald-600/10 text-emerald-700 dark:text-emerald-400";
+  if (status === "STALE") return "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300";
+  if (status === "FAILED") return "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400";
+  return "bg-secondary text-foreground";
+}
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-6xl flex-col gap-5 p-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <div class="mx-auto flex w-full max-w-[1020px] flex-col gap-5 px-8 pt-7 pb-12">
+    <div class="flex flex-wrap items-end justify-between gap-3">
       <div>
-        <h1 class="text-xl font-semibold">文档管理</h1>
-        <p class="text-sm text-muted-foreground">
-          支持上传 Markdown、TXT、PDF、DOCX、HTML 或导入网页链接。
+        <h1 class="text-2xl font-semibold tracking-tight">文档管理</h1>
+        <p v-if="activeKb?.description" class="mt-1 text-[13.5px] text-muted-foreground">
+          {{ activeKb.description }}
         </p>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
         <select
-          v-model="kbStore.activeKbId"
-          class="h-9 rounded-md border border-input bg-card px-3 text-sm"
+          v-model="activeKbId"
+          class="h-9 rounded-[9px] border border-[var(--hairline-strong)] bg-card px-3 text-[13px] font-medium outline-none"
           aria-label="选择知识库"
         >
-          <option v-if="kbStore.kbs.length === 0" value="">暂无知识库</option>
-          <option v-for="kb in kbStore.kbs" :key="kb.id" :value="kb.id">
+          <option v-if="kbs.length === 0" value="">暂无知识库</option>
+          <option v-for="kb in kbs" :key="kb.id" :value="kb.id">
             {{ kb.name }}
           </option>
         </select>
@@ -147,7 +171,7 @@ function onPreviewOpenChange(open: boolean): void {
         <Button
           variant="outline"
           type="button"
-          :disabled="!kbStore.activeKbId || uploading"
+          :disabled="!activeKbId || uploading"
           @click="webOpen = true"
         >
           <GlobeIcon class="size-4" />
@@ -157,14 +181,14 @@ function onPreviewOpenChange(open: boolean): void {
         <Button
           variant="outline"
           type="button"
-          :disabled="!kbStore.activeKbId || taskRunning"
+          :disabled="!activeKbId || taskRunning"
           @click="handleReindexKb"
         >
           <RefreshCwIcon class="size-4" />
           重建当前库
         </Button>
 
-        <Button type="button" :disabled="!kbStore.activeKbId || taskRunning" @click="triggerPicker">
+        <Button type="button" :disabled="!activeKbId || taskRunning" @click="triggerPicker">
           <UploadIcon class="size-4" />
           上传文件
         </Button>
@@ -180,15 +204,25 @@ function onPreviewOpenChange(open: boolean): void {
     </div>
 
     <div
-      v-if="kbStore.activeKbId"
-      class="rounded-lg border border-dashed px-6 py-5 text-center transition-colors"
-      :class="dragging ? 'border-primary bg-primary/5' : 'bg-card'"
+      v-if="activeKbId"
+      role="button"
+      tabindex="0"
+      class="flex cursor-pointer items-center justify-center gap-3 rounded-[11px] border border-dashed border-[var(--hairline-strong)] bg-card px-6 py-5 transition-colors hover:border-foreground hover:bg-secondary"
+      :class="dragging ? 'border-foreground bg-secondary' : ''"
+      @click="triggerPicker"
+      @keydown.enter.prevent="triggerPicker"
       @dragover.prevent="dragging = true"
       @dragleave.prevent="dragging = false"
       @drop.prevent="onDrop"
     >
-      <p class="text-sm text-muted-foreground">
-        将 `.md` / `.txt` / `.pdf` / `.docx` / `.html` 文件拖拽到此处，即可自动解析并写入本地索引
+      <UploadIcon class="size-5 shrink-0 text-muted-foreground" />
+      <p class="text-[13.5px] font-medium text-foreground">
+        将 <code class="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs">.md</code> /
+        <code class="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs">.txt</code> /
+        <code class="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs">.pdf</code> /
+        <code class="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs">.docx</code> /
+        <code class="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs">.html</code>
+        文件拖拽到此处，或点击选择文件
       </p>
     </div>
 
@@ -199,55 +233,57 @@ function onPreviewOpenChange(open: boolean): void {
       <AlertDescription>{{ actionNotice }}</AlertDescription>
     </Alert>
 
-    <section v-if="task || taskRunning" class="space-y-2 rounded-lg border bg-card p-3 text-sm">
-      <p role="status" class="font-medium">
-        <template v-if="!task">正在提交任务…</template>
-        <template v-else-if="task.status === 'COMPLETED'">
-          {{ task.kind === "batch_upload" ? "批量入库完成" : "重建完成" }} ·
-          成功 {{ task.succeeded }}，跳过 {{ task.skipped }}，失败 {{ task.failed }}
-        </template>
-        <template v-else-if="task.status === 'FAILED'">任务失败</template>
-        <template v-else>
-          {{ task.kind === "batch_upload" ? "批量入库中" : "重建中" }}
-          {{ task.completed }}/{{ task.total }}
-        </template>
-      </p>
-      <template v-if="task">
-        <progress
-          v-if="task.total > 0"
-          class="block h-2 w-full accent-primary"
-          :value="task.completed"
-          :max="task.total"
-          aria-label="文档任务进度"
-        />
-        <ul class="max-h-40 space-y-1 overflow-y-auto">
-          <li
-            v-for="(item, index) in task.items"
-            v-show="item.status === 'SKIPPED' || item.status === 'FAILED'"
-            :key="index"
-            class="break-all"
-            :class="item.status === 'FAILED' ? 'text-red-600' : 'text-muted-foreground'"
-          >
-            {{ item.title }} · {{ item.status === "SKIPPED" ? "已跳过" : "失败" }} · {{ item.errorMessage }}
-          </li>
-        </ul>
-      </template>
-    </section>
-
-    <div class="flex items-center gap-2">
-      <div class="relative max-w-sm flex-1">
-        <SearchIcon class="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
-        <Input
-          v-model="searchQuery"
-          placeholder="按标题过滤文档..."
-          class="pl-9"
-          @keydown.enter="refreshCurrentKb"
+    <section v-if="task || taskRunning" class="space-y-2 rounded-[11px] border bg-card p-3.5 text-xs">
+      <div class="flex items-center justify-between gap-2 text-muted-foreground">
+        <p role="status" class="font-medium text-foreground">
+          <template v-if="!task">正在提交任务…</template>
+          <template v-else-if="task.status === 'COMPLETED'">
+            {{ task.kind === "batch_upload" ? "批量入库完成" : "重建完成" }} ·
+            成功 {{ task.succeeded }}，跳过 {{ task.skipped }}，失败 {{ task.failed }}
+          </template>
+          <template v-else-if="task.status === 'FAILED'">任务失败</template>
+          <template v-else>
+            {{ task.kind === "batch_upload" ? "批量入库中" : "重建中" }}
+            {{ task.completed }}/{{ task.total }}
+          </template>
+        </p>
+        <span v-if="task && task.total > 0" class="font-mono tabular-nums">{{ taskPct }}%</span>
+      </div>
+      <div v-if="task && task.total > 0" class="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+        <div
+          class="h-full bg-foreground transition-[width] duration-200"
+          :style="{ width: `${taskPct}%` }"
         />
       </div>
-      <Button variant="outline" type="button" @click="refreshCurrentKb">筛选</Button>
-    </div>
+      <ul v-if="task" class="max-h-36 space-y-1 overflow-y-auto pt-1">
+        <li
+          v-for="(item, index) in task.items"
+          v-show="item.status === 'SKIPPED' || item.status === 'FAILED'"
+          :key="index"
+          class="break-all"
+          :class="item.status === 'FAILED' ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'"
+        >
+          {{ item.title }} · {{ item.status === "SKIPPED" ? "已跳过" : "失败" }} · {{ item.errorMessage }}
+        </li>
+      </ul>
+    </section>
 
-    <div class="rounded-lg border bg-card">
+    <div class="rounded-[11px] border bg-card p-4 shadow-[0_1px_2px_rgba(23,23,22,0.04)]">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div class="relative w-full max-w-xs">
+          <SearchIcon class="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+          <Input
+            v-model="searchQuery"
+            placeholder="按文档标题筛选..."
+            class="pl-9"
+            @keydown.enter="refreshCurrentKb"
+          />
+        </div>
+        <span v-if="activeKb" class="font-mono text-xs text-muted-foreground">
+          {{ activeKb.documentCount }} 篇文档 · {{ activeKb.chunkCount }} 个切片
+        </span>
+      </div>
+
       <Table>
         <TableHeader>
           <TableRow>
@@ -260,8 +296,8 @@ function onPreviewOpenChange(open: boolean): void {
         </TableHeader>
         <TableBody>
           <TableRow v-if="documents.length === 0">
-            <TableCell colspan="5" class="py-8 text-center text-sm text-muted-foreground">
-              {{ kbStore.activeKbId ? "该知识库暂无文档。" : "请先在「知识库」页面创建一个知识库。" }}
+            <TableCell colspan="5" class="py-10 text-center text-sm text-muted-foreground">
+              {{ activeKbId ? "该知识库暂无文档。" : "请先在「知识库」页面创建一个知识库。" }}
             </TableCell>
           </TableRow>
 
@@ -269,23 +305,29 @@ function onPreviewOpenChange(open: boolean): void {
             <TableCell class="font-medium">
               <div class="flex flex-col">
                 <span class="break-all">{{ doc.title }}</span>
-                <span v-if="doc.errorMessage" class="text-xs text-red-600">{{ doc.errorMessage }}</span>
+                <span v-if="doc.errorMessage" class="text-xs text-red-600 dark:text-red-400">
+                  {{ doc.errorMessage }}
+                </span>
               </div>
             </TableCell>
             <TableCell>
-              <Badge variant="outline">{{ doc.sourceType.toUpperCase() }}</Badge>
+              <span class="inline-block rounded border bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                {{ doc.sourceType.toUpperCase() }}
+              </span>
             </TableCell>
             <TableCell>
-              <Badge
-                :variant="doc.status === 'FAILED' ? 'destructive' : doc.status === 'READY' ? 'secondary' : 'outline'"
-                :class="doc.status === 'STALE' ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100' : undefined"
+              <span
+                class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium"
+                :class="statusPillClass(doc.status)"
               >
                 {{ statusLabels[doc.status] }}
-              </Badge>
+              </span>
             </TableCell>
-            <TableCell class="text-right tabular-nums">{{ doc.chunkCount }}</TableCell>
+            <TableCell class="text-right font-mono text-muted-foreground tabular-nums">
+              {{ doc.chunkCount }}
+            </TableCell>
             <TableCell class="text-right">
-              <div class="flex justify-end gap-1">
+              <div class="flex justify-end gap-0.5">
                 <Button
                   variant="ghost"
                   size="icon-sm"
@@ -297,7 +339,7 @@ function onPreviewOpenChange(open: boolean): void {
                 </Button>
                 <a
                   :href="`/api/documents/${doc.id}/file`"
-                  class="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent"
+                  class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
                   title="下载原文件"
                 >
                   <DownloadIcon class="size-3.5" />
@@ -316,7 +358,7 @@ function onPreviewOpenChange(open: boolean): void {
                   size="icon-sm"
                   type="button"
                   title="删除文档"
-                  class="text-red-600 hover:text-red-700"
+                  class="text-muted-foreground hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
                   @click="handleDelete(doc)"
                 >
                   <Trash2Icon class="size-3.5" />
@@ -363,14 +405,14 @@ function onPreviewOpenChange(open: boolean): void {
     <Dialog :open="previewDoc !== null" @update:open="onPreviewOpenChange">
       <DialogContent class="max-w-3xl">
         <DialogHeader>
-          <DialogTitle>切片预览：{{ previewDoc?.title }}</DialogTitle>
+          <DialogTitle>切片预览 · {{ previewDoc?.title }}</DialogTitle>
           <DialogDescription>共 {{ previewChunks.length }} 个检索片段</DialogDescription>
         </DialogHeader>
         <div class="flex max-h-[60vh] flex-col gap-3 overflow-y-auto pr-1">
           <div
             v-for="chunk in previewChunks"
             :key="chunk.id"
-            class="rounded-md border bg-secondary/50 p-3 text-sm"
+            class="rounded-lg border bg-background p-3 text-sm"
           >
             <div class="mb-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
               <span>#{{ chunk.chunkIndex + 1 }} · {{ formatLocatorText(chunk.locator) }}</span>

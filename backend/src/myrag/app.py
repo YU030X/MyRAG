@@ -27,7 +27,7 @@ from myrag.ingestion import (
     delete_document,
     delete_knowledge_base,
     ingest_file,
-    ingest_url,
+    ingest_web_url,
     mark_stale_documents,
     normalize_sync_dir,
     reindex_document,
@@ -167,6 +167,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        db.init_schema()
         async with (
             open_model_runtime(cfg, db, llm_client, reranker) as runtime,
             mcp_server.session_manager.run(),
@@ -192,7 +193,12 @@ def create_app(
     def current_model_runtime() -> ModelRuntime:
         return ModelRuntime(app.state.settings, app.state.llm_client, app.state.reranker)
 
-    mcp_server = create_mcp_server(db, current_model_runtime, app.state.vector_cache)
+    mcp_server = create_mcp_server(
+        db,
+        current_model_runtime,
+        app.state.vector_cache,
+        get_write_lock=lambda: app.state.index_lock,
+    )
     # Mount 会匹配 /mcp/ 下的子路径，这里直接委派精确路径以保留 /mcp。
     app.router.routes.append(Route("/mcp", mcp_server.streamable_http_app(), name="mcp"))
 
@@ -567,7 +573,7 @@ def create_app(
         kb_id: str, body: WebIngestRequest, request: Request
     ) -> DocumentOut:
         async with indexing() as (settings, client):
-            return await ingest_url(
+            return await ingest_web_url(
                 db,
                 settings,
                 client,

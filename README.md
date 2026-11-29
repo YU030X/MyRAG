@@ -62,7 +62,12 @@ uv run python -m myrag
 
 ## MCP Server 接入
 
-提供四个只读工具 `list_knowledge_bases`、`list_documents`、`search_knowledge_base`、`get_chunk_context`，以及文档资源模板 `myrag://kb/{kb_id}/doc/{doc_id}`。
+| 类型 | 能力 |
+| --- | --- |
+| 只读工具 | `list_knowledge_bases` 列出知识库，`list_documents` 列出文档，`search_knowledge_base` 检索证据，`get_chunk_context` 读取切片上下文。 |
+| 写入工具 | `ingest_web_url(kb_id, url, title?)` 抓取公开的 HTTP(S) 网页，`ingest_markdown_note(kb_id, title, content)` 保存并索引 Markdown 笔记。同一知识库内的相同内容会返回重复错误。 |
+| 资源模板 | `myrag://kb/{kb_id}/doc/{doc_id}` 返回文档元信息及按原文顺序排列的父切片。 |
+| Prompts 模板 | `summarize_kb_topic(kb_id, topic)` 生成带出处和证据缺口的技术总结指引。`qa_with_citations(question, kb_ids?)` 生成带行内引用的证据问答指引，`kb_ids` 可传入逗号分隔的知识库 ID。 |
 
 **stdio** 客户端在项目根目录运行以下命令。服务启动时读取 `.env` 和同一数据目录的 SQLite 设置，数据库中的配置优先。
 

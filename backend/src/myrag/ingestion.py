@@ -4,10 +4,12 @@ import asyncio
 import hashlib
 import json
 import re
+import socket
 import stat
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Connection, Row
 from typing import Literal
@@ -43,6 +45,10 @@ type _EmbeddingResult = tuple[list[bytes | None], int | None, str | None, str | 
 def _sanitize_filename(filename: str) -> str:
     name = Path(filename).name
     cleaned = re.sub(r"[^\w.\-]+", "_", name).strip("._")
+    if len(cleaned.encode("utf-8")) > 200:
+        suffix = Path(cleaned).suffix
+        stem = cleaned.removesuffix(suffix)
+        cleaned = stem.encode("utf-8")[:200].decode("utf-8", "ignore") + suffix
     return cleaned or "document.bin"
 
 
@@ -221,16 +227,20 @@ def _check_knowledge_base(db: Database, kb_id: str) -> None:
         require_knowledge_base(conn, kb_id)
 
 
-def _check_file_hash(db: Database, kb_id: str, content_hash: str) -> None:
-    with db.connect() as conn:
-        require_knowledge_base(conn, kb_id)
-        existing = conn.execute(
-            "SELECT title FROM documents "
-            "WHERE kb_id = ? AND content_hash = ? AND status != 'FAILED' LIMIT 1",
-            (kb_id, content_hash),
-        ).fetchone()
+def _require_new_content(conn: Connection, kb_id: str, content_hash: str) -> None:
+    require_knowledge_base(conn, kb_id)
+    existing = conn.execute(
+        "SELECT title FROM documents "
+        "WHERE kb_id = ? AND content_hash = ? AND status != 'FAILED' LIMIT 1",
+        (kb_id, content_hash),
+    ).fetchone()
     if existing is not None:
         raise DuplicateDocumentError(f"知识库中已存在相同内容文档「{existing['title']}」")
+
+
+def _check_new_content(db: Database, kb_id: str, content_hash: str) -> None:
+    with db.connect() as conn:
+        _require_new_content(conn, kb_id, content_hash)
 
 
 def mark_stale_documents(conn: Connection, embedding_model: str) -> None:
@@ -297,6 +307,7 @@ def _write_document(
     vector_cache: VectorIndexCache | None,
     source_rel_path: str | None = None,
     previous: Row | None = None,
+    check_duplicate: bool = False,
 ) -> DocumentOut:
     _, _, _, embed_error = embedding_result
     now = utc_now()
@@ -307,6 +318,9 @@ def _write_document(
     try:
         file_path.write_bytes(content)
         with db.connect() as conn:
+            if check_duplicate:
+                conn.execute("BEGIN IMMEDIATE")
+                _require_new_content(conn, kb_id, content_hash)
             conn.execute(
                 """
                 INSERT INTO documents (
@@ -372,6 +386,7 @@ async def _ingest_document(
     source_url: str | None = None,
     vector_cache: VectorIndexCache | None = None,
 ) -> DocumentOut:
+    await asyncio.to_thread(_check_new_content, db, kb_id, content_hash)
     doc_id = str(uuid.uuid4())
     source_type, doc_title, rel_path, parents = await asyncio.to_thread(
         _prepare_new_document,
@@ -401,6 +416,7 @@ async def _ingest_document(
         children=children,
         embedding_result=embedding_result,
         vector_cache=vector_cache,
+        check_duplicate=True,
     )
 
 
@@ -419,7 +435,6 @@ async def ingest_file(
         raise ParseError("上传的文件为空")
 
     content_hash = await asyncio.to_thread(lambda: hashlib.sha256(content).hexdigest())
-    await asyncio.to_thread(_check_file_hash, db, kb_id, content_hash)
     return await _ingest_document(
         db,
         settings,
@@ -541,7 +556,7 @@ async def _sync_file(
     content = await asyncio.to_thread(_read_sync_file, root, settings.files_dir, change.rel_path)
     content_hash = await asyncio.to_thread(lambda: hashlib.sha256(content).hexdigest())
     if change.row is None:
-        await asyncio.to_thread(_check_file_hash, db, kb_id, content_hash)
+        await asyncio.to_thread(_check_new_content, db, kb_id, content_hash)
 
     filename = Path(change.rel_path).name
     doc_id = change.row["id"] if change.row is not None else str(uuid.uuid4())
@@ -656,24 +671,61 @@ async def sync_folder(
     return FolderSyncResultOut(kb_id=kb_id, sync_dir=str(root), errors=errors, **counts)
 
 
-async def fetch_url_bytes(url: str) -> tuple[bytes, str]:
-    if not url.startswith(("http://", "https://")):
+async def _resolve_public_web_addresses(url: httpx.URL) -> list[str]:
+    if url.scheme not in ("http", "https") or not url.host:
         raise ParseError("只支持 http:// 或 https:// 网页链接")
+    if url.userinfo:
+        raise ParseError("网页链接不能包含用户名或密码")
+    records = await asyncio.get_running_loop().getaddrinfo(
+        url.raw_host.decode("ascii"), url.port, type=socket.SOCK_STREAM
+    )
+    addresses = list(dict.fromkeys(record[4][0] for record in records))
+    for address in addresses:
+        ip = ip_address(address)
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if not ip.is_global or ip.is_multicast or getattr(ip, "is_site_local", False):
+            raise ParseError("网页链接只能访问公网地址")
+    if not addresses:
+        raise ParseError("网页链接没有可用的公网地址")
+    return addresses
+
+
+async def fetch_url_bytes(url: str) -> tuple[bytes, str]:
     async with httpx.AsyncClient(
-        follow_redirects=True,
         timeout=httpx.Timeout(20.0),
+        trust_env=False,
+        limits=httpx.Limits(max_keepalive_connections=0),
         headers={"User-Agent": "MyRAG/0.1 (Personal Knowledge Base)"},
     ) as client:
         try:
-            resp = await client.get(url)
-        except httpx.HTTPError as exc:
+            target = httpx.URL(url)
+            for _ in range(client.max_redirects + 1):
+                addresses = await _resolve_public_web_addresses(target)
+                host = target.raw_host.decode("ascii")
+                # 连接已校验的 IP，保留原始 Host 和 TLS 主机名，防止连接时再次解析域名。
+                for index, address in enumerate(addresses, 1):
+                    try:
+                        resp = await client.get(
+                            target.copy_with(host=address),
+                            headers={"Host": target.netloc.decode("ascii")},
+                            extensions={"sni_hostname": host},
+                        )
+                        break
+                    except (httpx.ConnectError, httpx.ConnectTimeout):
+                        if index == len(addresses):
+                            raise
+                if resp.has_redirect_location:
+                    target = target.join(resp.headers["location"])
+                    continue
+                if resp.status_code >= 400:
+                    raise ParseError(f"网页返回错误状态码: {resp.status_code}")
+                return resp.content, str(target)
+        except (httpx.HTTPError, httpx.InvalidURL, OSError) as exc:
             raise ParseError(f"抓取网页失败: {exc}") from exc
-        if resp.status_code >= 400:
-            raise ParseError(f"网页返回错误状态码: {resp.status_code}")
-        return resp.content, str(resp.url)
+        raise ParseError("网页重定向次数过多")
 
 
-async def ingest_url(
+async def ingest_web_url(
     db: Database,
     settings: Settings,
     llm_client: LLMClient,

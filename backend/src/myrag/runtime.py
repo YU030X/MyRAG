@@ -24,7 +24,6 @@ async def open_model_runtime(
     reranker: Reranker | None = None,
 ) -> AsyncIterator[ModelRuntime]:
     settings.ensure_dirs()
-    db.init_schema()
     active = settings.apply_overrides(db.load_settings_overrides())
     async with AsyncExitStack() as stack:
         if llm_client is None:

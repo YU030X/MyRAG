@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from myrag import services
+from myrag import ingestion, services
 from myrag.config import get_settings
 from myrag.db import Database
-from myrag.ingestion import NotFoundError
 from myrag.retrieval import VectorIndexCache
 from myrag.runtime import ModelRuntime, open_model_runtime
 
@@ -20,9 +20,12 @@ def create_mcp_server(
     db: Database,
     get_runtime: Callable[[], ModelRuntime],
     vector_cache: VectorIndexCache | None = None,
+    *,
+    get_write_lock: Callable[[], asyncio.Lock] | None = None,
 ) -> FastMCP:
     server = FastMCP("MyRAG", streamable_http_path="/mcp", stateless_http=True, json_response=True)
     read_only = ToolAnnotations(readOnlyHint=True)
+    write = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
 
     @server.tool(annotations=read_only)
     def list_knowledge_bases() -> list[dict[str, Any]]:
@@ -70,12 +73,86 @@ def create_mcp_server(
         result = services.get_chunk_context(db, chunk_id=chunk_id, window=window)
         return result.model_dump(mode="json", by_alias=True)
 
+    @server.tool(annotations=write)
+    async def ingest_web_url(
+        kb_id: str,
+        url: Annotated[str, Field(min_length=1, max_length=2000)],
+        title: Annotated[str | None, Field(max_length=200)] = None,
+    ) -> dict[str, Any]:
+        """将公开网页抓取并索引到指定知识库。"""
+        async with get_write_lock() if get_write_lock is not None else nullcontext():
+            runtime = get_runtime()
+            document = await ingestion.ingest_web_url(
+                db,
+                runtime.settings,
+                runtime.llm_client,
+                kb_id=kb_id,
+                url=url,
+                title=title,
+                vector_cache=vector_cache,
+            )
+        return document.model_dump(mode="json", by_alias=True)
+
+    @server.tool(annotations=write)
+    async def ingest_markdown_note(
+        kb_id: str,
+        title: Annotated[str, Field(min_length=1, max_length=200)],
+        content: Annotated[str, Field(min_length=1, max_length=200_000)],
+    ) -> dict[str, Any]:
+        """将 Markdown 笔记保存并索引到指定知识库。"""
+        title = title.strip()
+        if not title:
+            raise ValueError("笔记标题不能为空")
+        filename = title if title.lower().endswith((".md", ".markdown")) else f"{title}.md"
+        async with get_write_lock() if get_write_lock is not None else nullcontext():
+            runtime = get_runtime()
+            document = await ingestion.ingest_file(
+                db,
+                runtime.settings,
+                runtime.llm_client,
+                kb_id=kb_id,
+                filename=filename,
+                content=content.encode("utf-8"),
+                title=title,
+                vector_cache=vector_cache,
+            )
+        return document.model_dump(mode="json", by_alias=True)
+
+    @server.prompt()
+    def summarize_kb_topic(kb_id: str, topic: str) -> str:
+        """围绕指定知识库中的主题撰写带出处的技术总结。"""
+        return (
+            f"请总结知识库 {kb_id} 中与以下主题有关的技术资料。\n"
+            f"主题：{topic}\n\n"
+            f"先调用 search_knowledge_base，将 kb_ids 设为只包含 {kb_id!r} 的列表，以主题为查询。"
+            "需要核对上下文时，用命中的 chunkId 调用 get_chunk_context，"
+            f"或用命中的 docId 读取 myrag://kb/{kb_id}/doc/{{doc_id}}。\n"
+            "按概述、关键技术要点、证据缺口组织总结。每条技术结论都必须在行内标注"
+            "文档标题和命中位置（章节、页码或切片 ID）。缺失或相互冲突的证据须明确说明。"
+        )
+
+    @server.prompt()
+    def qa_with_citations(question: str, kb_ids: str = "") -> str:
+        """检索知识库并根据可引用的证据回答问题。"""
+        kb_ids = kb_ids.strip()
+        scope = (
+            f"将逗号分隔的知识库 ID {kb_ids!r} 拆成列表，作为 kb_ids。"
+            if kb_ids
+            else "先调用 list_knowledge_bases，选择与问题相关的知识库 ID 作为 kb_ids。"
+        )
+        return (
+            f"请回答以下问题。\n问题：{question}\n\n"
+            f"{scope}调用 search_knowledge_base，以问题为查询检索证据。"
+            "严格根据检索到的证据回答，每条实质性陈述都须附行内出处，注明文档标题和"
+            "命中位置（章节、页码或切片 ID）。如果证据不足以回答，明确拒答并指出缺失的证据。"
+        )
+
     @server.resource("myrag://kb/{kb_id}/doc/{doc_id}", mime_type="text/markdown")
     def read_document(kb_id: str, doc_id: str) -> str:
         """读取文档元信息和按原文顺序排列的父切片。"""
         document = services.get_document(db, doc_id=doc_id)
         if document.kb_id != kb_id:
-            raise NotFoundError(f"文档 {doc_id} 不属于知识库 {kb_id}")
+            raise ingestion.NotFoundError(f"文档 {doc_id} 不属于知识库 {kb_id}")
         metadata = [
             f"# {document.title}",
             "",
@@ -94,6 +171,7 @@ def create_mcp_server(
 async def main() -> None:
     settings = get_settings()
     db = Database(settings.db_path)
+    db.init_schema()
     async with open_model_runtime(settings, db) as runtime:
         # 独立进程每次读取当前向量，Web 进程写入时无需跨进程通知缓存失效。
         await create_mcp_server(db, lambda: runtime).run_stdio_async()

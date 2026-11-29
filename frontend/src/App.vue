@@ -430,7 +430,7 @@ onMounted(() => {
         </DialogHeader>
         <div class="flex min-w-0 flex-col gap-3 text-xs">
           <p class="leading-relaxed text-muted-foreground">
-            单进程同时提供 Web UI 与标准 MCP 接口，外部客户端（Cursor / Claude Desktop / Codex）可直接检索并溯源本地知识库。
+            外部客户端（Cursor / Claude Desktop / Codex）可通过 MCP 检索和写入本地知识库。
           </p>
           <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">Streamable HTTP（随 Web 主进程自动挂载）</div>
@@ -442,8 +442,11 @@ onMounted(() => {
           </div>
           <div class="min-w-0 space-y-1">
             <div class="font-medium text-muted-foreground">暴露工具与资源</div>
-            <pre class="w-full max-w-full overflow-x-auto rounded-lg border bg-secondary p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words">Tools: list_knowledge_bases · list_documents · search_knowledge_base · get_chunk_context
-Resource: myrag://kb/{kb_id}/doc/{doc_id}</pre>
+            <pre class="w-full max-w-full whitespace-pre-wrap break-all rounded-lg border bg-secondary p-2.5 font-mono text-[11.5px] leading-relaxed">只读工具　list_knowledge_bases · list_documents
+　　　　　search_knowledge_base · get_chunk_context
+写入工具　ingest_web_url · ingest_markdown_note
+资源模板　myrag://kb/{kb_id}/doc/{doc_id}
+Prompts　 summarize_kb_topic · qa_with_citations</pre>
           </div>
         </div>
       </DialogContent>

@@ -107,7 +107,7 @@ class RetrievedChunk:
 
 @dataclass(frozen=True)
 class RetrievalOutput:
-    mode: Literal["hybrid", "keyword"]
+    mode: Literal["hybrid", "keyword", "vector"]
     candidates: list[RetrievedChunk]
     reranked: bool = False
     rerank_top_score: float | None = None
@@ -116,6 +116,7 @@ class RetrievalOutput:
     vector_hits: int = 0
     rerank_input_count: int = 0
     rerank_kept_count: int = 0
+    filtered_out_count: int = 0
     retrieval_ms: int = 0
     rerank_ms: int = 0
     embedding_degraded: str | None = None
@@ -134,6 +135,11 @@ async def search_chunks(
     kb_ids: list[str],
     query: str,
     top_k: int | None = None,
+    search_mode: Literal["auto", "hybrid", "keyword", "vector"] = "auto",
+    rrf_k: float = 60.0,
+    retrieval_min_score: float | None = None,
+    use_rerank: bool | None = None,
+    rerank_min_score: float | None = None,
     expand_adjacent: bool = True,
     map_to_parent: bool = True,
     reranker: Reranker | None = None,
@@ -141,39 +147,53 @@ async def search_chunks(
 ) -> RetrievalOutput:
     """召回并重排索引切片，默认聚合为父块后补充相邻上下文。"""
 
+    vector_only = search_mode == "vector"
+    mode: Literal["hybrid", "keyword", "vector"] = "vector" if vector_only else "keyword"
     unique_kbs = list(dict.fromkeys(kb_ids))
     if not unique_kbs or not query.strip():
-        return RetrievalOutput(mode="keyword", candidates=[])
+        return RetrievalOutput(mode=mode, candidates=[])
 
     limit = top_k or settings.retrieval_top_k
     retrieval_start = perf_counter()
     embedding_degraded = None
     # 1. FTS5 关键词召回
-    kw_rows = await asyncio.to_thread(_keyword_matches, db, unique_kbs, query)
+    kw_rows = (
+        [] if vector_only else await asyncio.to_thread(_keyword_matches, db, unique_kbs, query)
+    )
 
     # 2. 向量召回。未传缓存时保留无向量则跳过 Embedding 调用的行为。
     vec_rows: list[tuple[str, float]] = []
-    mode: Literal["hybrid", "keyword"] = "keyword"
-    if settings.embedding_configured and (
+    vector_mode: Literal["hybrid", "keyword"] = "keyword"
+    if search_mode != "keyword" and settings.embedding_configured and (
         vector_cache is not None or await asyncio.to_thread(_has_embeddings, db, unique_kbs)
     ):
         try:
             q_vecs = await llm_client.embed([query])
         except (LLMNotConfiguredError, LLMRequestError) as exc:
-            embedding_degraded = f"向量调用失败，已回退关键词检索（{type(exc).__name__}）"
+            fallback = "" if vector_only else "，已回退关键词检索"
+            embedding_degraded = f"向量调用失败{fallback}（{type(exc).__name__}）"
         else:
-            if q_vecs:
+            if q_vecs and q_vecs[0]:
                 index = vector_cache if vector_cache is not None else VectorIndexCache()
-                mode, vec_rows = await asyncio.to_thread(
+                vector_mode, vec_rows = await asyncio.to_thread(
                     index.score,
                     db,
                     unique_kbs,
                     settings.embedding_model,
                     q_vecs[0],
-                    settings.retrieval_min_score,
+                    settings.retrieval_min_score
+                    if retrieval_min_score is None
+                    else retrieval_min_score,
                 )
 
-    candidates = await asyncio.to_thread(_collect_candidates, db, kw_rows, vec_rows)
+    if not vector_only:
+        mode = vector_mode
+    elif vector_mode == "keyword" and embedding_degraded is None:
+        embedding_degraded = (
+            "没有可用向量" if settings.embedding_configured else "未配置 Embedding 模型"
+        )
+
+    candidates = await asyncio.to_thread(_collect_candidates, db, kw_rows, vec_rows, rrf_k)
     recalled = candidates
     retrieval_ms = int((perf_counter() - retrieval_start) * 1000)
     reranked = False
@@ -181,8 +201,14 @@ async def search_chunks(
     rerank_input_count = rerank_kept_count = rerank_ms = 0
     rerank_degraded = None
     excluded_ids: set[str] = set()
-    if settings.rerank_configured and reranker is not None and candidates:
+    if (
+        use_rerank is not False
+        and settings.rerank_configured
+        and reranker is not None
+        and candidates
+    ):
         rerank_start = perf_counter()
+        threshold = settings.rerank_min_score if rerank_min_score is None else rerank_min_score
         pool = candidates[: max(limit * 3, 15)]
         rerank_input_count = len(pool)
         docs = ["\n".join((c.document_title, *c.heading_path, c.text)) for c in pool]
@@ -193,13 +219,13 @@ async def search_chunks(
         else:
             reranked = True
             top_score = scores[0][1] if scores else None
-            if top_score is None or top_score < settings.rerank_min_score:
+            if top_score is None or top_score < threshold:
                 candidates = []
             else:
                 candidates = [
                     replace(pool[index], rerank_score=score)
                     for index, score in scores
-                    if score >= settings.rerank_min_score
+                    if score >= threshold
                 ]
                 rerank_kept_count = len(candidates)
             if map_to_parent:
@@ -226,6 +252,7 @@ async def search_chunks(
         vector_hits=len(vec_rows),
         rerank_input_count=rerank_input_count,
         rerank_kept_count=rerank_kept_count,
+        filtered_out_count=max(0, rerank_input_count - rerank_kept_count) if reranked else 0,
         retrieval_ms=retrieval_ms,
         rerank_ms=rerank_ms,
         embedding_degraded=embedding_degraded,
@@ -311,9 +338,9 @@ def _collect_candidates(
     db: Database,
     kw_rows: list[tuple[str, float]],
     vec_rows: list[tuple[str, float]],
+    rrf_k: float,
 ) -> list[RetrievedChunk]:
     # 3. RRF 融合
-    rrf_k = 60.0
     vec_rank: dict[str, int] = {}
     vec_score_map: dict[str, float] = {}
     for rank, (cid, score) in enumerate(vec_rows, start=1):

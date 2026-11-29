@@ -577,17 +577,34 @@ def create_app(
 
     # --- Search --------------------------------------------------------------
 
-    @app.post("/api/search", response_model=SearchResponse)
+    @app.post("/api/search", response_model=SearchResponse, response_model_exclude_unset=True)
     async def search(body: SearchRequest, request: Request) -> SearchResponse:
-        return await services.search_knowledge_base(
+        """显式传入任一策略参数（如 mode=auto）时，额外返回检索统计。"""
+        result = await services.search_knowledge_base(
             request.app.state.db,
             request.app.state.settings,
             request.app.state.llm_client,
             kb_ids=body.kb_ids,
             query=body.query,
             top_k=body.top_k,
+            search_mode=body.mode,
+            rrf_k=body.rrf_k,
+            retrieval_min_score=body.retrieval_min_score,
+            use_rerank=body.use_rerank,
+            rerank_min_score=body.rerank_min_score,
+            map_to_parent=body.map_to_parent,
+            expand_adjacent=body.expand_adjacent,
             reranker=request.app.state.reranker,
             vector_cache=request.app.state.vector_cache,
+        )
+        if body.model_fields_set - {"kb_ids", "query", "top_k"}:
+            return result
+        return SearchResponse(
+            mode=result.mode,
+            candidates=result.candidates,
+            reranked=result.reranked,
+            rerank_top_score=result.rerank_top_score,
+            degraded_reason=result.degraded_reason,
         )
 
     # --- Conversations & QA --------------------------------------------------

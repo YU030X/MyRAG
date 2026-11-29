@@ -118,6 +118,13 @@ class SearchRequest(ApiModel):
     kb_ids: list[str] = Field(min_length=1)
     query: str = Field(min_length=1, max_length=4000)
     top_k: int | None = Field(default=None, ge=1, le=20)
+    mode: Literal["auto", "hybrid", "keyword", "vector"] = "auto"
+    rrf_k: float | None = Field(default=None, gt=0, le=1000)
+    retrieval_min_score: float | None = Field(default=None, ge=-1.0, le=1.0)
+    use_rerank: bool | None = None
+    rerank_min_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    map_to_parent: bool = True
+    expand_adjacent: bool = False
 
 
 class SearchCandidateOut(ApiModel):
@@ -135,11 +142,18 @@ class SearchCandidateOut(ApiModel):
 
 
 class SearchResponse(ApiModel):
-    mode: Literal["hybrid", "keyword"]
+    mode: Literal["hybrid", "keyword", "vector"]
     candidates: list[SearchCandidateOut]
     reranked: bool = False
     rerank_top_score: float | None = None
     degraded_reason: str | None = None
+    keyword_hits: int = 0
+    vector_hits: int = 0
+    rerank_input_count: int = 0
+    rerank_kept_count: int = 0
+    filtered_out_count: int = 0
+    retrieval_ms: int = 0
+    rerank_ms: int = 0
 
 
 class ConversationCreate(ApiModel):

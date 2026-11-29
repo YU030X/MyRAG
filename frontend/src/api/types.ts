@@ -153,6 +153,19 @@ export interface MessageItem {
   createdAt: string;
 }
 
+export interface SearchPayload {
+  kbIds: string[];
+  query: string;
+  mode?: "auto" | "hybrid" | "keyword" | "vector";
+  topK?: number | null;
+  rrfK?: number | null;
+  retrievalMinScore?: number | null;
+  useRerank?: boolean | null;
+  rerankMinScore?: number | null;
+  mapToParent?: boolean;
+  expandAdjacent?: boolean;
+}
+
 export interface SearchCandidate {
   chunkId: string;
   docId: string;
@@ -168,11 +181,18 @@ export interface SearchCandidate {
 }
 
 export interface SearchResponse {
-  mode: "hybrid" | "keyword";
+  mode: "hybrid" | "keyword" | "vector";
   candidates: SearchCandidate[];
   reranked: boolean;
   rerankTopScore: number | null;
   degradedReason: string | null;
+  keywordHits: number;
+  vectorHits: number;
+  rerankInputCount: number;
+  rerankKeptCount: number;
+  filteredOutCount: number;
+  retrievalMs: number;
+  rerankMs: number;
 }
 
 export function formatLocatorText(locator: Record<string, unknown>): string {

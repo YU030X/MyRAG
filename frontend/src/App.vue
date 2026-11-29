@@ -9,6 +9,7 @@ import {
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   SettingsIcon,
+  SlidersHorizontalIcon,
 } from "@lucide/vue";
 
 import { api, pollTask } from "@/api/client";
@@ -21,14 +22,16 @@ import { useKbStore } from "@/stores/kb";
 import ChatView from "@/views/ChatView.vue";
 import DocumentsView from "@/views/DocumentsView.vue";
 import KnowledgeBasesView from "@/views/KnowledgeBasesView.vue";
+import PlaygroundView from "@/views/PlaygroundView.vue";
 import SettingsView from "@/views/SettingsView.vue";
 
-type PageKey = "chat" | "knowledge-bases" | "documents" | "settings";
+type PageKey = "chat" | "knowledge-bases" | "documents" | "playground" | "settings";
 
 const pages: { key: PageKey; label: string; icon: Component }[] = [
   { key: "chat", label: "AI 问答", icon: MessagesSquareIcon },
   { key: "knowledge-bases", label: "知识库", icon: LibraryIcon },
   { key: "documents", label: "文档管理", icon: FileTextIcon },
+  { key: "playground", label: "检索实验台", icon: SlidersHorizontalIcon },
   { key: "settings", label: "模型设置", icon: SettingsIcon },
 ];
 
@@ -193,6 +196,7 @@ onMounted(() => {
           @open-chat="selectPage('chat')"
         />
         <DocumentsView v-else-if="activePage === 'documents'" />
+        <PlaygroundView v-else-if="activePage === 'playground'" />
         <SettingsView v-else />
       </main>
     </div>

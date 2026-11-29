@@ -8,6 +8,7 @@ import type {
   ModelSettingsUpdate,
   ModelTestRequest,
   ModelTestResponse,
+  SearchPayload,
   SearchResponse,
   SystemStatus,
   TaskOut,
@@ -96,8 +97,8 @@ export const api = {
   getTask: (taskId: string) => request<TaskOut>(`/api/tasks/${taskId}`),
 
   // Search
-  search: (kbIds: string[], query: string, topK?: number) =>
-    request<SearchResponse>("/api/search", jsonInit("POST", { kbIds, query, topK })),
+  search: (payload: SearchPayload) =>
+    request<SearchResponse>("/api/search", jsonInit("POST", { ...payload, mode: payload.mode ?? "auto" })),
 
   // Conversations & Chat
   listConversations: () => request<ConversationItem[]>("/api/conversations"),

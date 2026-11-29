@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from sqlite3 import Connection, Row
+from typing import Literal
 
 from myrag.config import Settings
 from myrag.db import Database, utc_now
@@ -161,6 +162,11 @@ async def search_knowledge_base(
     kb_ids: list[str],
     query: str,
     top_k: int | None = None,
+    search_mode: Literal["auto", "hybrid", "keyword", "vector"] = "auto",
+    rrf_k: float | None = None,
+    retrieval_min_score: float | None = None,
+    use_rerank: bool | None = None,
+    rerank_min_score: float | None = None,
     expand_adjacent: bool = False,
     map_to_parent: bool = True,
     reranker: Reranker | None = None,
@@ -173,6 +179,11 @@ async def search_knowledge_base(
         kb_ids=kb_ids,
         query=query,
         top_k=top_k,
+        search_mode=search_mode,
+        rrf_k=60.0 if rrf_k is None else rrf_k,
+        retrieval_min_score=retrieval_min_score,
+        use_rerank=use_rerank,
+        rerank_min_score=rerank_min_score,
         expand_adjacent=expand_adjacent,
         map_to_parent=map_to_parent,
         reranker=reranker,
@@ -187,4 +198,11 @@ async def search_knowledge_base(
         reranked=result.reranked,
         rerank_top_score=result.rerank_top_score,
         degraded_reason=result.degraded_reason,
+        keyword_hits=result.keyword_hits,
+        vector_hits=result.vector_hits,
+        rerank_input_count=result.rerank_input_count,
+        rerank_kept_count=result.rerank_kept_count,
+        filtered_out_count=result.filtered_out_count,
+        retrieval_ms=result.retrieval_ms,
+        rerank_ms=result.rerank_ms,
     )

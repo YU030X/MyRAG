@@ -22,6 +22,7 @@ class ChunkData:
     chunk_role: Literal["parent", "child"] = "parent"
     parent_index: int | None = None
     _blocks: tuple[ParsedBlock, ...] = field(default=(), repr=False, compare=False)
+    context_prefix: str | None = None
 
 
 def _split_long_text(text: str, max_chars: int, overlap_chars: int) -> list[str]:

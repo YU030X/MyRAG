@@ -23,6 +23,7 @@ OVERRIDABLE_KEYS = frozenset(
         "rerank_min_score",
         "retrieval_top_k",
         "retrieval_min_score",
+        "contextual_retrieval_enabled",
     }
 )
 
@@ -80,6 +81,7 @@ class Settings(BaseSettings):
     # 检索参数
     retrieval_top_k: int = 6
     retrieval_min_score: float = 0.25
+    contextual_retrieval_enabled: bool = False
 
     @property
     def data_dir(self) -> Path:
@@ -144,6 +146,8 @@ class Settings(BaseSettings):
                 patch[key] = max(1, min(20, int(value)))
             elif key in {"retrieval_min_score", "rerank_min_score"}:
                 patch[key] = max(0.0, min(1.0, float(value)))
+            elif key == "contextual_retrieval_enabled":
+                patch[key] = value.strip().lower() in {"true", "1", "yes", "on"}
             else:
                 patch[key] = value
         return self.model_copy(update=patch)

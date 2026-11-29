@@ -49,6 +49,7 @@ const form = ref({
   rerankMinScore: 0.35,
   retrievalTopK: 6,
   retrievalMinScore: 0.25,
+  contextualRetrievalEnabled: false,
 });
 
 function syncFromSettings(data: ModelSettings): void {
@@ -69,6 +70,7 @@ function syncFromSettings(data: ModelSettings): void {
   }
   form.value.retrievalTopK = data.retrievalTopK;
   form.value.retrievalMinScore = data.retrievalMinScore;
+  form.value.contextualRetrievalEnabled = data.contextualRetrievalEnabled;
   clearLlmKey.value = false;
   clearEmbeddingKey.value = false;
   clearRerankKey.value = false;
@@ -183,6 +185,7 @@ function snapRerankScore(value: number): void {
 function resetRetrievalDefaults(): void {
   form.value.retrievalTopK = 6;
   form.value.retrievalMinScore = 0.25;
+  form.value.contextualRetrievalEnabled = false;
 }
 
 async function save(): Promise<void> {
@@ -201,6 +204,7 @@ async function save(): Promise<void> {
     rerankMinScore: form.value.rerankMinScore,
     retrievalTopK: Number(form.value.retrievalTopK),
     retrievalMinScore: Number(form.value.retrievalMinScore),
+    contextualRetrievalEnabled: form.value.contextualRetrievalEnabled,
   };
   if (form.value.llmApiKey.trim()) {
     payload.llmApiKey = form.value.llmApiKey.trim();
@@ -825,6 +829,38 @@ function presetChipClass(active: boolean): string {
           <span class="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
             即时生效
           </span>
+        </div>
+
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <Label for="contextual-retrieval" class="text-sm font-medium">
+              上下文增强切片（Contextual Retrieval）
+            </Label>
+            <p id="contextual-retrieval-description" class="mt-0.5 text-xs text-muted-foreground">
+              入库或重建时调用对话模型为切片补充 1–2 句文档语境摘要，提升跨章节检索准确度，同时增加入库耗时与模型调用。
+            </p>
+          </div>
+          <label class="inline-flex shrink-0 cursor-pointer items-center gap-2 select-none">
+            <input
+              id="contextual-retrieval"
+              v-model="form.contextualRetrievalEnabled"
+              type="checkbox"
+              class="peer sr-only"
+              aria-describedby="contextual-retrieval-description"
+            />
+            <span
+              class="inline-flex h-[18px] w-8 items-center rounded-full border border-[var(--hairline-strong)] bg-secondary p-0.5 transition-colors peer-checked:border-primary peer-checked:bg-primary peer-focus-visible:ring-2 peer-focus-visible:ring-ring"
+              aria-hidden="true"
+            >
+              <span
+                class="size-3 rounded-full bg-muted-foreground transition-transform"
+                :class="form.contextualRetrievalEnabled ? 'translate-x-3.5 bg-primary-foreground' : ''"
+              />
+            </span>
+            <span class="text-xs text-muted-foreground" aria-hidden="true">
+              {{ form.contextualRetrievalEnabled ? "开启" : "关闭" }}
+            </span>
+          </label>
         </div>
 
         <div class="grid gap-3.5 sm:grid-cols-2">

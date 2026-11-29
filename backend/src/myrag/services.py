@@ -27,7 +27,7 @@ LEFT JOIN documents AS d ON d.kb_id = kb.id
 """
 
 _CHUNK_SELECT = """
-SELECT id, doc_id, chunk_index, heading_path, text, locator_json,
+SELECT id, doc_id, chunk_index, heading_path, text, context_prefix, locator_json,
        embedding IS NOT NULL OR EXISTS (
            SELECT 1 FROM chunks AS child
            WHERE child.parent_id = c.id AND child.embedding IS NOT NULL
@@ -123,6 +123,7 @@ def _row_to_chunk(row: Row) -> ChunkOut:
         chunk_index=row["chunk_index"],
         heading_path=json.loads(row["heading_path"]),
         text=row["text"],
+        context_prefix=row["context_prefix"],
         locator=json.loads(row["locator_json"]),
         has_embedding=bool(row["has_embedding"]),
     )

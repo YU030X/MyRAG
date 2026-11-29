@@ -110,6 +110,7 @@ def _settings_to_out(s: Settings) -> ModelSettingsOut:
         rerank_min_score=s.rerank_min_score,
         retrieval_top_k=s.retrieval_top_k,
         retrieval_min_score=s.retrieval_min_score,
+        contextual_retrieval_enabled=s.contextual_retrieval_enabled,
     )
 
 
@@ -290,6 +291,8 @@ def create_app(
             updates["retrieval_top_k"] = str(body.retrieval_top_k)
         if body.retrieval_min_score is not None:
             updates["retrieval_min_score"] = str(body.retrieval_min_score)
+        if body.contextual_retrieval_enabled is not None:
+            updates["contextual_retrieval_enabled"] = str(body.contextual_retrieval_enabled).lower()
 
         new_cfg = s.apply_overrides(updates)
         with database.connect() as conn:

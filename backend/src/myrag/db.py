@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     chunk_index INTEGER NOT NULL,
     heading_path TEXT NOT NULL DEFAULT '[]',
     text TEXT NOT NULL,
+    context_prefix TEXT,
     locator_json TEXT NOT NULL,
     embedding BLOB,
     embedding_dim INTEGER,
@@ -150,6 +151,8 @@ class Database:
                 conn.execute(
                     "ALTER TABLE chunks ADD COLUMN chunk_role TEXT NOT NULL DEFAULT 'parent'"
                 )
+            if "context_prefix" not in chunk_columns:
+                conn.execute("ALTER TABLE chunks ADD COLUMN context_prefix TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_parent_id ON chunks(parent_id)")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chunks_role "

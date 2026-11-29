@@ -28,6 +28,7 @@ export interface ModelSettings {
   rerankMinScore: number;
   retrievalTopK: number;
   retrievalMinScore: number;
+  contextualRetrievalEnabled: boolean;
 }
 
 export interface ModelSettingsUpdate {
@@ -43,6 +44,7 @@ export interface ModelSettingsUpdate {
   rerankMinScore?: number;
   retrievalTopK?: number;
   retrievalMinScore?: number;
+  contextualRetrievalEnabled?: boolean;
 }
 
 export interface ModelTestRequest {
@@ -123,6 +125,7 @@ export interface ChunkItem {
   chunkIndex: number;
   headingPath: string[];
   text: string;
+  contextPrefix?: string | null;
   locator: Record<string, unknown>;
   hasEmbedding: boolean;
 }

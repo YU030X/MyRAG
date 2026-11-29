@@ -121,6 +121,7 @@ class ChunkOut(ApiModel):
     text: str
     locator: dict[str, Any]
     has_embedding: bool
+    context_prefix: str | None = None
 
 
 class ChunkContextOut(ApiModel):
@@ -244,6 +245,7 @@ class ModelSettingsOut(ApiModel):
     rerank_min_score: float = Field(ge=0.0, le=1.0)
     retrieval_top_k: int
     retrieval_min_score: float
+    contextual_retrieval_enabled: bool = False
 
 
 class ModelSettingsUpdate(ApiModel):
@@ -259,6 +261,7 @@ class ModelSettingsUpdate(ApiModel):
     rerank_min_score: float | None = Field(default=None, ge=0.0, le=1.0)
     retrieval_top_k: int | None = Field(default=None, ge=1, le=20)
     retrieval_min_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    contextual_retrieval_enabled: bool | None = None
 
 
 class ModelTestRequest(ApiModel):

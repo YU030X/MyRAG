@@ -25,7 +25,14 @@ from myrag.ingestion import (
     reindex_knowledge_base,
     row_to_document,
 )
-from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, OpenAICompatibleClient
+from myrag.llm import (
+    LLMClient,
+    LLMNotConfiguredError,
+    LLMRequestError,
+    OpenAICompatibleClient,
+    OpenAICompatibleReranker,
+    Reranker,
+)
 from myrag.models import (
     AskRequest,
     ChunkOut,
@@ -92,6 +99,12 @@ def _settings_to_out(s: Settings) -> ModelSettingsOut:
         embedding_api_key_set=bool(s.embedding_api_key.strip()),
         embedding_api_key_masked=mask_secret(s.embedding_api_key),
         embedding_configured=s.embedding_configured,
+        rerank_base_url=s.rerank_base_url,
+        rerank_model=s.rerank_model,
+        rerank_api_key_set=bool(s.rerank_api_key.strip()),
+        rerank_api_key_masked=mask_secret(s.rerank_api_key),
+        rerank_configured=s.rerank_configured,
+        rerank_min_score=s.rerank_min_score,
         retrieval_top_k=s.retrieval_top_k,
         retrieval_min_score=s.retrieval_min_score,
     )
@@ -112,6 +125,8 @@ def create_app(
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
     frontend_dist: Path | None = None,
+    *,
+    reranker: Reranker | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     db = Database(cfg.db_path)
@@ -130,13 +145,23 @@ def create_app(
             embedding_api_key=active_cfg.effective_embedding_api_key,
             embedding_model=active_cfg.embedding_model,
         )
+        owns_reranker = reranker is None
+        active_reranker = reranker if reranker is not None else OpenAICompatibleReranker(
+            base_url=active_cfg.effective_rerank_base_url,
+            api_key=active_cfg.effective_rerank_api_key,
+            model=active_cfg.rerank_model,
+        )
         app.state.settings = active_cfg
         app.state.db = db
         app.state.llm_client = client
         app.state.owns_llm_client = owned_client
+        app.state.reranker = active_reranker
+        app.state.owns_reranker = owns_reranker
         try:
             yield
         finally:
+            if owns_reranker:
+                await active_reranker.aclose()
             if owned_client:
                 await client.aclose()
 
@@ -166,6 +191,8 @@ def create_app(
             llm_model=s.llm_model,
             embedding_configured=s.embedding_configured,
             embedding_model=s.embedding_model,
+            rerank_configured=s.rerank_configured,
+            rerank_model=s.rerank_model,
             data_dir=str(s.data_dir),
         )
 
@@ -203,6 +230,17 @@ def create_app(
         if body.embedding_model is not None:
             updates["embedding_model"] = body.embedding_model.strip()
 
+        if body.rerank_base_url is not None:
+            updates["rerank_base_url"] = _validate_optional_http_url(
+                body.rerank_base_url, "重排模型地址"
+            )
+        if body.rerank_api_key is not None:
+            updates["rerank_api_key"] = body.rerank_api_key.strip()
+        if body.rerank_model is not None:
+            updates["rerank_model"] = body.rerank_model.strip()
+        if body.rerank_min_score is not None:
+            updates["rerank_min_score"] = str(body.rerank_min_score)
+
         if body.retrieval_top_k is not None:
             updates["retrieval_top_k"] = str(body.retrieval_top_k)
         if body.retrieval_min_score is not None:
@@ -222,11 +260,49 @@ def create_app(
                 embedding_api_key=new_cfg.effective_embedding_api_key,
                 embedding_model=new_cfg.embedding_model,
             )
+        active_reranker = request.app.state.reranker
+        if isinstance(active_reranker, OpenAICompatibleReranker):
+            active_reranker.update_config(
+                base_url=new_cfg.effective_rerank_base_url,
+                api_key=new_cfg.effective_rerank_api_key,
+                model=new_cfg.rerank_model,
+            )
         return _settings_to_out(new_cfg)
 
     @app.post("/api/settings/test", response_model=ModelTestResponse)
     async def test_model_connection(body: ModelTestRequest, request: Request) -> ModelTestResponse:
         s: Settings = request.app.state.settings
+        if body.target == "rerank":
+            probe_reranker = None
+            if request.app.state.owns_reranker:
+                base_url = _validate_optional_http_url(
+                    body.base_url if body.base_url is not None else s.rerank_base_url,
+                    "重排模型地址",
+                ) or s.llm_base_url
+                key = body.api_key if body.api_key is not None else s.rerank_api_key
+                llm_key = body.llm_api_key if body.llm_api_key is not None else s.llm_api_key
+                probe_reranker = OpenAICompatibleReranker(
+                    base_url=base_url,
+                    api_key=key.strip() or llm_key,
+                    model=body.model if body.model is not None else s.rerank_model,
+                )
+            active_reranker: Reranker = probe_reranker or request.app.state.reranker
+            try:
+                scores = await active_reranker.rerank(
+                    "加班餐补是多少？", ["加班餐补为 50 元。", "员工每年有 10 天年假。"], top_n=2
+                )
+                if not scores:
+                    return ModelTestResponse(ok=False, message="重排接口未返回分数")
+                top_score = scores[0][1]
+                return ModelTestResponse(
+                    ok=True, message=f"重排连接正常（最高分 {top_score:.3f}）", top_score=top_score
+                )
+            except (LLMNotConfiguredError, LLMRequestError) as exc:
+                return ModelTestResponse(ok=False, message=str(exc))
+            finally:
+                if probe_reranker is not None:
+                    await probe_reranker.aclose()
+
         if not request.app.state.owns_llm_client:
             injected: LLMClient = request.app.state.llm_client
             try:
@@ -499,6 +575,7 @@ def create_app(
             query=body.query,
             top_k=body.top_k,
             expand_adjacent=False,
+            reranker=request.app.state.reranker,
         )
         return SearchResponse(
             mode=result.mode,
@@ -514,9 +591,13 @@ def create_app(
                     vector_score=c.vector_score,
                     keyword_score=c.keyword_score,
                     fusion_score=c.fusion_score,
+                    rerank_score=c.rerank_score,
                 )
                 for c in result.candidates
             ],
+            reranked=result.reranked,
+            rerank_top_score=result.rerank_top_score,
+            degraded_reason=result.degraded_reason,
         )
 
     # --- Conversations & QA --------------------------------------------------
@@ -620,6 +701,7 @@ def create_app(
             request.app.state.llm_client,
             conv_id=conv_id,
             question=body.question.strip(),
+            reranker=request.app.state.reranker,
         )
 
     @app.post("/api/conversations/{conv_id}/messages/stream")
@@ -633,6 +715,7 @@ def create_app(
                 request.app.state.llm_client,
                 conv_id=conv_id,
                 question=body.question.strip(),
+                reranker=request.app.state.reranker,
             ):
                 yield _format_sse(item["event"], item["data"])
 

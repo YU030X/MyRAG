@@ -112,6 +112,12 @@ onMounted(() => {
             {{ kbStore.status.embeddingConfigured ? "混合向量" : "纯关键词" }}
           </Badge>
         </div>
+        <div class="flex items-center justify-between gap-1">
+          <span>重排</span>
+          <Badge :variant="kbStore.status.rerankConfigured ? 'secondary' : 'outline'">
+            {{ kbStore.status.rerankConfigured ? "已开启" : "未开启" }}
+          </Badge>
+        </div>
       </button>
     </aside>
 

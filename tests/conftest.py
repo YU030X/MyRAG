@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from myrag.app import create_app
 from myrag.config import Settings
-from myrag.llm import LLMNotConfiguredError, l2_normalize
+from myrag.llm import LLMNotConfiguredError, LLMRequestError, l2_normalize
 
 
 class FakeLLMClient:
@@ -74,9 +74,29 @@ class FakeLLMClient:
         return None
 
 
+class FakeReranker:
+    def __init__(self, scores: Sequence[float] = (0.9, 0.6)) -> None:
+        self.scores = scores
+        self.error: LLMRequestError | None = None
+        self.calls: list[tuple[str, list[str], int | None]] = []
+
+    async def rerank(
+        self, query: str, documents: Sequence[str], *, top_n: int | None = None
+    ) -> list[tuple[int, float]]:
+        self.calls.append((query, list(documents), top_n))
+        if self.error is not None:
+            raise self.error
+        return sorted(enumerate(self.scores[: len(documents)]), key=lambda item: -item[1])[:top_n]
+
+    async def aclose(self) -> None:
+        return None
+
+
 @pytest.fixture
 def make_settings(tmp_path: Path):
-    def _factory(*, with_llm: bool = True, with_embedding: bool = True) -> Settings:
+    def _factory(
+        *, with_llm: bool = True, with_embedding: bool = True, with_rerank: bool = False
+    ) -> Settings:
         return Settings(
             myrag_data_dir=tmp_path / "data",
             llm_base_url="https://api.example.com/v1",
@@ -85,6 +105,10 @@ def make_settings(tmp_path: Path):
             embedding_base_url="https://api.example.com/v1",
             embedding_api_key="test-key" if with_embedding else "",
             embedding_model="test-embed" if with_embedding else "",
+            rerank_base_url="",
+            rerank_api_key="",
+            rerank_model="test-rerank" if with_rerank else "",
+            rerank_min_score=0.35,
         )
 
     return _factory
@@ -96,3 +120,12 @@ def client(make_settings) -> Iterator[tuple[TestClient, FakeLLMClient]]:
     app = create_app(settings=make_settings(), llm_client=fake_llm)
     with TestClient(app) as c:
         yield c, fake_llm
+
+
+@pytest.fixture
+def rerank_client(make_settings) -> Iterator[tuple[TestClient, FakeLLMClient, FakeReranker]]:
+    llm = FakeLLMClient()
+    reranker = FakeReranker()
+    app = create_app(settings=make_settings(with_rerank=True), llm_client=llm, reranker=reranker)
+    with TestClient(app) as http:
+        yield http, llm, reranker

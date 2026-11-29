@@ -171,6 +171,46 @@ def test_no_evidence_short_circuits_llm(client) -> None:
     assert len(fake_llm.chat_calls) == 0
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_low_rerank_score_refuses_without_calling_chat(rerank_client, stream: bool) -> None:
+    http, fake_llm, reranker = rerank_client
+    reranker.scores = (0.299,)
+    kb_id = http.post("/api/knowledge-bases", json={"name": "公司制度"}).json()["id"]
+    response = http.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={"file": ("policy.txt", "加班餐补标准为每晚 50 元。".encode(), "text/plain")},
+    )
+    assert response.status_code == 201
+    assert http.put("/api/settings", json={"rerankMinScore": 0.3}).status_code == 200
+
+    question = "加班餐补多少？"
+    search = http.post("/api/search", json={"kbIds": [kb_id], "query": question})
+    assert search.status_code == 200
+    assert search.json() == {
+        "mode": "hybrid",
+        "candidates": [],
+        "reranked": True,
+        "rerankTopScore": 0.299,
+        "degradedReason": None,
+    }
+
+    conv_id = http.post("/api/conversations", json={"kbIds": [kb_id]}).json()["id"]
+    url = f"/api/conversations/{conv_id}/messages"
+    response = http.post(f"{url}/stream" if stream else url, json={"question": question})
+    assert response.status_code == 200
+    if stream:
+        events = _parse_sse_events(response.text)
+        assert events[0] == ("stage", {"stage": "retrieving"})
+        assert [name for name, _ in events] == ["stage", "delta", "done"]
+        msg = events[-1][1]
+    else:
+        msg = response.json()
+    assert msg["insufficientEvidence"] is True
+    assert msg["citations"] == []
+    assert http.get(url).json()[-1] == msg
+    assert len(fake_llm.chat_calls) == 0
+
+
 def test_unconfigured_llm_returns_503_gracefully(make_settings) -> None:
     fake_llm = FakeLLMClient(llm_enabled=False, embedding_enabled=False)
     app = create_app(

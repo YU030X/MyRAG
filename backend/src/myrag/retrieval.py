@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from sqlite3 import Row
 from typing import Any, Literal
 
@@ -10,7 +10,7 @@ import numpy as np
 
 from myrag.config import Settings
 from myrag.db import Database
-from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
+from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.tokenizer import build_fts5_query
 
 
@@ -27,12 +27,16 @@ class RetrievedChunk:
     vector_score: float | None
     keyword_score: float | None
     fusion_score: float
+    rerank_score: float | None = None
 
 
 @dataclass(frozen=True)
 class RetrievalOutput:
     mode: Literal["hybrid", "keyword"]
     candidates: list[RetrievedChunk]
+    reranked: bool = False
+    rerank_top_score: float | None = None
+    degraded_reason: str | None = None
 
 
 def _placeholders(count: int) -> str:
@@ -48,14 +52,16 @@ async def search_chunks(
     query: str,
     top_k: int | None = None,
     expand_adjacent: bool = True,
+    reranker: Reranker | None = None,
 ) -> RetrievalOutput:
-    """混合检索：SQLite FTS5 BM25 + 本地 numpy 余弦向量 + RRF 融合。"""
+    """混合检索：关键词与向量召回、RRF 融合及可选重排。"""
 
     unique_kbs = list(dict.fromkeys(kb_ids))
     if not unique_kbs or not query.strip():
         return RetrievalOutput(mode="keyword", candidates=[])
 
     limit = top_k or settings.retrieval_top_k
+    degraded: list[str] = []
     # 1. FTS5 关键词召回
     kw_rows = await asyncio.to_thread(_keyword_matches, db, unique_kbs, query)
 
@@ -67,18 +73,53 @@ async def search_chunks(
         if emb_rows:
             try:
                 q_vecs = await llm_client.embed([query])
-            except (LLMNotConfiguredError, LLMRequestError):
-                q_vecs = []
+            except (LLMNotConfiguredError, LLMRequestError) as exc:
+                degraded.append(f"向量调用失败，已回退关键词检索（{type(exc).__name__}）")
+            else:
+                if q_vecs:
+                    mode, vec_rows = await asyncio.to_thread(
+                        _score_embeddings, settings, emb_rows, q_vecs[0]
+                    )
 
-            if q_vecs:
-                mode, vec_rows = await asyncio.to_thread(
-                    _score_embeddings, settings, emb_rows, q_vecs[0]
+    candidates = await asyncio.to_thread(_collect_candidates, db, kw_rows, vec_rows)
+    reranked = False
+    top_score = None
+    excluded_ids: set[str] = set()
+    if settings.rerank_configured and reranker is not None and candidates:
+        pool = candidates[: max(limit * 3, 15)]
+        docs = ["\n".join((c.document_title, *c.heading_path, c.text)) for c in pool]
+        try:
+            scores = await reranker.rerank(query, docs, top_n=len(docs))
+        except (LLMNotConfiguredError, LLMRequestError) as exc:
+            degraded.append(f"重排调用失败，已回退 RRF 排序（{type(exc).__name__}）")
+        else:
+            reranked = True
+            top_score = scores[0][1] if scores else None
+            if top_score is None or top_score < settings.rerank_min_score:
+                return RetrievalOutput(
+                    mode=mode,
+                    candidates=[],
+                    reranked=True,
+                    rerank_top_score=top_score,
+                    degraded_reason="；".join(degraded) or None,
                 )
+            candidates = [
+                replace(pool[index], rerank_score=score)
+                for index, score in scores
+                if score >= settings.rerank_min_score
+            ]
+            excluded_ids = {c.chunk_id for c in pool} - {c.chunk_id for c in candidates}
 
-    candidates = await asyncio.to_thread(
-        _collect_candidates, db, kw_rows, vec_rows, limit, expand_adjacent
+    selected = await asyncio.to_thread(
+        _select_candidates, db, candidates, limit, expand_adjacent, excluded_ids
     )
-    return RetrievalOutput(mode=mode, candidates=candidates)
+    return RetrievalOutput(
+        mode=mode,
+        candidates=selected,
+        reranked=reranked,
+        rerank_top_score=top_score,
+        degraded_reason="；".join(degraded) or None,
+    )
 
 
 def _keyword_matches(db: Database, kb_ids: list[str], query: str) -> list[tuple[str, float]]:
@@ -152,8 +193,6 @@ def _collect_candidates(
     db: Database,
     kw_rows: list[tuple[str, float]],
     vec_rows: list[tuple[str, float]],
-    limit: int,
-    expand_adjacent: bool,
 ) -> list[RetrievedChunk]:
     # 3. RRF 融合
     rrf_k = 60.0
@@ -192,7 +231,7 @@ def _collect_candidates(
         ),
     )
 
-    # 4. 读取完整 chunk DTO 并按每文档最多 3 个切片选取
+    # 4. 按融合顺序读取重排和证据组装所需的正文与标题
     id_ph = _placeholders(len(sorted_ids))
     with db.connect() as conn:
         rows = conn.execute(
@@ -205,76 +244,80 @@ def _collect_candidates(
             """,
             sorted_ids,
         ).fetchall()
-        row_map = {r["id"]: r for r in rows}
+    row_map = {r["id"]: r for r in rows}
+    return [
+        _row_to_chunk(
+            row_map[cid], fusion_scores[cid], vec_score_map.get(cid), kw_score_map.get(cid)
+        )
+        for cid in sorted_ids
+        if cid in row_map
+    ]
 
-        selected: list[RetrievedChunk] = []
-        per_doc_count: dict[str, int] = {}
-        seen_ids: set[str] = set()
 
-        for cid in sorted_ids:
-            r = row_map.get(cid)
-            if r is None:
-                continue
-            doc_id = r["doc_id"]
-            if per_doc_count.get(doc_id, 0) >= 3:
-                continue
-            per_doc_count[doc_id] = per_doc_count.get(doc_id, 0) + 1
-            seen_ids.add(cid)
-            selected.append(
-                RetrievedChunk(
-                    chunk_id=r["id"],
-                    doc_id=doc_id,
-                    kb_id=r["kb_id"],
-                    document_title=r["document_title"],
-                    chunk_index=r["chunk_index"],
-                    heading_path=tuple(json.loads(r["heading_path"])),
-                    text=r["text"],
-                    locator=json.loads(r["locator_json"]),
-                    vector_score=vec_score_map.get(cid),
-                    keyword_score=kw_score_map.get(cid),
-                    fusion_score=fusion_scores[cid],
-                )
-            )
-            if len(selected) >= limit:
-                break
+def _row_to_chunk(
+    row: Row,
+    fusion_score: float,
+    vector_score: float | None = None,
+    keyword_score: float | None = None,
+) -> RetrievedChunk:
+    return RetrievedChunk(
+        chunk_id=row["id"],
+        doc_id=row["doc_id"],
+        kb_id=row["kb_id"],
+        document_title=row["document_title"],
+        chunk_index=row["chunk_index"],
+        heading_path=tuple(json.loads(row["heading_path"])),
+        text=row["text"],
+        locator=json.loads(row["locator_json"]),
+        vector_score=vector_score,
+        keyword_score=keyword_score,
+        fusion_score=fusion_score,
+    )
 
-        # 5. 若命中稀疏，为高优种子补同文档相邻切片
-        if expand_adjacent and selected and len(selected) < limit:
-            for seed in list(selected):
+
+def _select_candidates(
+    db: Database,
+    candidates: list[RetrievedChunk],
+    limit: int,
+    expand_adjacent: bool,
+    excluded_ids: set[str],
+) -> list[RetrievedChunk]:
+    selected: list[RetrievedChunk] = []
+    per_doc_count: dict[str, int] = {}
+    for candidate in candidates:
+        doc_id = candidate.doc_id
+        if per_doc_count.get(doc_id, 0) >= 3:
+            continue
+        per_doc_count[doc_id] = per_doc_count.get(doc_id, 0) + 1
+        selected.append(candidate)
+        if len(selected) >= limit:
+            break
+
+    # 命中稀疏时补相邻上下文，跳过已被重排淘汰的切片。
+    if not expand_adjacent or not selected or len(selected) >= limit:
+        return selected
+
+    seen_ids = excluded_ids | {c.chunk_id for c in selected}
+    with db.connect() as conn:
+        for seed in list(selected):
+            adj_rows = conn.execute(
+                """
+                SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
+                       c.text, c.locator_json, d.title AS document_title
+                FROM chunks AS c
+                JOIN documents AS d ON d.id = c.doc_id
+                WHERE c.doc_id = ?
+                  AND c.chunk_index IN (?, ?)
+                ORDER BY c.chunk_index ASC
+                """,
+                (seed.doc_id, seed.chunk_index - 1, seed.chunk_index + 1),
+            ).fetchall()
+            for row in adj_rows:
+                if row["id"] in seen_ids:
+                    continue
+                seen_ids.add(row["id"])
+                selected.append(_row_to_chunk(row, seed.fusion_score * 0.5))
                 if len(selected) >= limit:
-                    break
-                adj_rows = conn.execute(
-                    """
-                    SELECT c.id, c.doc_id, c.kb_id, c.chunk_index, c.heading_path,
-                           c.text, c.locator_json, d.title AS document_title
-                    FROM chunks AS c
-                    JOIN documents AS d ON d.id = c.doc_id
-                    WHERE c.doc_id = ?
-                      AND c.chunk_index IN (?, ?)
-                    ORDER BY c.chunk_index ASC
-                    """,
-                    (seed.doc_id, seed.chunk_index - 1, seed.chunk_index + 1),
-                ).fetchall()
-                for ar in adj_rows:
-                    if ar["id"] in seen_ids:
-                        continue
-                    seen_ids.add(ar["id"])
-                    selected.append(
-                        RetrievedChunk(
-                            chunk_id=ar["id"],
-                            doc_id=ar["doc_id"],
-                            kb_id=ar["kb_id"],
-                            document_title=ar["document_title"],
-                            chunk_index=ar["chunk_index"],
-                            heading_path=tuple(json.loads(ar["heading_path"])),
-                            text=ar["text"],
-                            locator=json.loads(ar["locator_json"]),
-                            vector_score=None,
-                            keyword_score=None,
-                            fusion_score=seed.fusion_score * 0.5,
-                        )
-                    )
-                    if len(selected) >= limit:
-                        break
+                    return selected
 
     return selected

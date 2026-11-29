@@ -3,6 +3,8 @@ export interface SystemStatus {
   llmModel: string;
   embeddingConfigured: boolean;
   embeddingModel: string;
+  rerankConfigured: boolean;
+  rerankModel: string;
   dataDir: string;
 }
 
@@ -17,6 +19,12 @@ export interface ModelSettings {
   embeddingApiKeySet: boolean;
   embeddingApiKeyMasked: string;
   embeddingConfigured: boolean;
+  rerankBaseUrl: string;
+  rerankModel: string;
+  rerankApiKeySet: boolean;
+  rerankApiKeyMasked: string;
+  rerankConfigured: boolean;
+  rerankMinScore: number;
   retrievalTopK: number;
   retrievalMinScore: number;
 }
@@ -28,21 +36,27 @@ export interface ModelSettingsUpdate {
   embeddingBaseUrl?: string;
   embeddingApiKey?: string;
   embeddingModel?: string;
+  rerankBaseUrl?: string;
+  rerankApiKey?: string;
+  rerankModel?: string;
+  rerankMinScore?: number;
   retrievalTopK?: number;
   retrievalMinScore?: number;
 }
 
 export interface ModelTestRequest {
-  target: "llm" | "embedding";
+  target: "llm" | "embedding" | "rerank";
   baseUrl?: string;
   apiKey?: string;
   model?: string;
+  llmApiKey?: string;
 }
 
 export interface ModelTestResponse {
   ok: boolean;
   message: string;
   dimension: number | null;
+  topScore: number | null;
 }
 
 export interface KnowledgeBase {
@@ -117,11 +131,15 @@ export interface SearchCandidate {
   vectorScore: number | null;
   keywordScore: number | null;
   fusionScore: number;
+  rerankScore: number | null;
 }
 
 export interface SearchResponse {
   mode: "hybrid" | "keyword";
   candidates: SearchCandidate[];
+  reranked: boolean;
+  rerankTopScore: number | null;
+  degradedReason: string | null;
 }
 
 export function formatLocatorText(locator: Record<string, unknown>): string {

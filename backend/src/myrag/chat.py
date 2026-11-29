@@ -9,7 +9,7 @@ from typing import Any
 from myrag.config import Settings
 from myrag.db import Database, utc_now
 from myrag.ingestion import NotFoundError
-from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
+from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.models import CitationItem, MessageOut
 from myrag.retrieval import RetrievedChunk, search_chunks
 
@@ -231,11 +231,12 @@ async def ask(
     *,
     conv_id: str,
     question: str,
+    reranker: Reranker | None = None,
 ) -> MessageOut:
     kb_ids, title, history = _load_conversation_and_history(db, conv_id)
     search_query = await _rewrite_query(llm_client, history, question)
     retrieval = await search_chunks(
-        db, settings, llm_client, kb_ids=kb_ids, query=search_query, expand_adjacent=True
+        db, settings, llm_client, kb_ids=kb_ids, query=search_query, reranker=reranker
     )
     if not retrieval.candidates:
         return _persist_turn(
@@ -269,6 +270,7 @@ async def ask_stream(
     *,
     conv_id: str,
     question: str,
+    reranker: Reranker | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     try:
         kb_ids, title, history = _load_conversation_and_history(db, conv_id)
@@ -279,7 +281,7 @@ async def ask_stream(
     yield {"event": "stage", "data": {"stage": "retrieving"}}
     search_query = await _rewrite_query(llm_client, history, question)
     retrieval = await search_chunks(
-        db, settings, llm_client, kb_ids=kb_ids, query=search_query, expand_adjacent=True
+        db, settings, llm_client, kb_ids=kb_ids, query=search_query, reranker=reranker
     )
     if not retrieval.candidates:
         msg = _persist_turn(

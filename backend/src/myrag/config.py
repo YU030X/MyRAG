@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -16,6 +17,10 @@ OVERRIDABLE_KEYS = frozenset(
         "embedding_base_url",
         "embedding_api_key",
         "embedding_model",
+        "rerank_base_url",
+        "rerank_api_key",
+        "rerank_model",
+        "rerank_min_score",
         "retrieval_top_k",
         "retrieval_min_score",
     }
@@ -27,7 +32,10 @@ def is_local_model_url(url: str) -> bool:
     raw = url.strip()
     if not raw:
         return False
-    host = urlsplit(raw).hostname
+    try:
+        host = urlsplit(raw).hostname
+    except ValueError:
+        return False
     return host in _LOCAL_HOSTS
 
 
@@ -62,6 +70,12 @@ class Settings(BaseSettings):
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_model: str = ""
+
+    # 重排模型（留空模型名称则关闭重排）
+    rerank_base_url: str = ""
+    rerank_api_key: str = ""
+    rerank_model: str = ""
+    rerank_min_score: float = Field(default=0.35, ge=0.0, le=1.0)
 
     # 检索参数
     retrieval_top_k: int = 6
@@ -104,6 +118,23 @@ class Settings(BaseSettings):
             and (self.effective_embedding_api_key or is_local_model_url(base_url))
         )
 
+    @property
+    def effective_rerank_base_url(self) -> str:
+        return (self.rerank_base_url.strip() or self.llm_base_url.strip()).rstrip("/")
+
+    @property
+    def effective_rerank_api_key(self) -> str:
+        return self.rerank_api_key.strip() or self.llm_api_key.strip()
+
+    @property
+    def rerank_configured(self) -> bool:
+        base_url = self.effective_rerank_base_url
+        return bool(
+            self.rerank_model.strip()
+            and base_url
+            and (self.effective_rerank_api_key or is_local_model_url(base_url))
+        )
+
     def apply_overrides(self, overrides: dict[str, str]) -> Settings:
         patch: dict[str, object] = {}
         for key, value in overrides.items():
@@ -111,7 +142,7 @@ class Settings(BaseSettings):
                 continue
             if key == "retrieval_top_k":
                 patch[key] = max(1, min(20, int(value)))
-            elif key == "retrieval_min_score":
+            elif key in {"retrieval_min_score", "rerank_min_score"}:
                 patch[key] = max(0.0, min(1.0, float(value)))
             else:
                 patch[key] = value

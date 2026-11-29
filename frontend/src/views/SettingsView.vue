@@ -24,11 +24,14 @@ const saveNotice = ref("");
 const current = ref<ModelSettings | null>(null);
 const clearLlmKey = ref(false);
 const clearEmbeddingKey = ref(false);
+const clearRerankKey = ref(false);
 
 const testingLlm = ref(false);
 const llmTestResult = ref<ModelTestResponse | null>(null);
 const testingEmbedding = ref(false);
 const embeddingTestResult = ref<ModelTestResponse | null>(null);
+const testingRerank = ref(false);
+const rerankTestResult = ref<ModelTestResponse | null>(null);
 
 const form = ref({
   llmBaseUrl: "",
@@ -37,6 +40,10 @@ const form = ref({
   embeddingBaseUrl: "",
   embeddingApiKey: "",
   embeddingModel: "",
+  rerankBaseUrl: "",
+  rerankApiKey: "",
+  rerankModel: "",
+  rerankMinScore: 0.35,
   retrievalTopK: 6,
   retrievalMinScore: 0.25,
 });
@@ -49,10 +56,15 @@ function syncFromSettings(data: ModelSettings): void {
   form.value.embeddingBaseUrl = data.embeddingBaseUrl;
   form.value.embeddingApiKey = "";
   form.value.embeddingModel = data.embeddingModel;
+  form.value.rerankBaseUrl = data.rerankBaseUrl;
+  form.value.rerankApiKey = "";
+  form.value.rerankModel = data.rerankModel;
+  form.value.rerankMinScore = data.rerankMinScore;
   form.value.retrievalTopK = data.retrievalTopK;
   form.value.retrievalMinScore = data.retrievalMinScore;
   clearLlmKey.value = false;
   clearEmbeddingKey.value = false;
+  clearRerankKey.value = false;
 }
 
 async function load(): Promise<void> {
@@ -82,10 +94,16 @@ function clearSavedEmbeddingKey(): void {
   form.value.embeddingApiKey = "";
 }
 
+function clearSavedRerankKey(): void {
+  clearRerankKey.value = true;
+  form.value.rerankApiKey = "";
+}
+
 function applyPreset(preset: "deepseek" | "openai" | "siliconflow" | "ollama"): void {
   saveNotice.value = "";
   llmTestResult.value = null;
   embeddingTestResult.value = null;
+  rerankTestResult.value = null;
   if (preset === "deepseek") {
     form.value.llmBaseUrl = "https://api.deepseek.com/v1";
     form.value.llmModel = "deepseek-chat";
@@ -99,11 +117,15 @@ function applyPreset(preset: "deepseek" | "openai" | "siliconflow" | "ollama"): 
     form.value.llmModel = "deepseek-ai/DeepSeek-V3";
     form.value.embeddingBaseUrl = "https://api.siliconflow.cn/v1";
     form.value.embeddingModel = "BAAI/bge-m3";
+    form.value.rerankBaseUrl = "https://api.siliconflow.cn/v1";
+    form.value.rerankModel = "BAAI/bge-reranker-v2-m3";
   } else {
     form.value.llmBaseUrl = "http://127.0.0.1:11434/v1";
     form.value.llmModel = "qwen2.5:7b";
     form.value.embeddingBaseUrl = "http://127.0.0.1:11434/v1";
     form.value.embeddingModel = "bge-m3";
+    form.value.rerankBaseUrl = "";
+    form.value.rerankModel = "";
   }
 }
 
@@ -118,6 +140,9 @@ async function save(): Promise<void> {
     llmModel: form.value.llmModel.trim(),
     embeddingBaseUrl: form.value.embeddingBaseUrl.trim(),
     embeddingModel: form.value.embeddingModel.trim(),
+    rerankBaseUrl: form.value.rerankBaseUrl.trim(),
+    rerankModel: form.value.rerankModel.trim(),
+    rerankMinScore: form.value.rerankMinScore,
     retrievalTopK: Number(form.value.retrievalTopK),
     retrievalMinScore: Number(form.value.retrievalMinScore),
   };
@@ -131,6 +156,10 @@ async function save(): Promise<void> {
     payload.embeddingApiKey = form.value.embeddingApiKey.trim();
   } else if (clearEmbeddingKey.value) {
     payload.embeddingApiKey = "";
+  }
+
+  if (form.value.rerankApiKey.trim() || clearRerankKey.value) {
+    payload.rerankApiKey = form.value.rerankApiKey.trim();
   }
 
   try {
@@ -165,6 +194,7 @@ async function testLlm(): Promise<void> {
       ok: false,
       message: err instanceof Error ? err.message : "连接测试失败",
       dimension: null,
+      topScore: null,
     };
   } finally {
     testingLlm.value = false;
@@ -195,9 +225,37 @@ async function testEmbedding(): Promise<void> {
       ok: false,
       message: err instanceof Error ? err.message : "向量连接测试失败",
       dimension: null,
+      topScore: null,
     };
   } finally {
     testingEmbedding.value = false;
+  }
+}
+
+async function testRerank(): Promise<void> {
+  if (testingRerank.value) return;
+  testingRerank.value = true;
+  rerankTestResult.value = null;
+  const { rerankBaseUrl, llmBaseUrl, rerankModel } = form.value;
+  const apiKey = form.value.rerankApiKey.trim();
+  const llmApiKey = form.value.llmApiKey.trim();
+  try {
+    rerankTestResult.value = await api.testModelConnection({
+      target: "rerank",
+      baseUrl: rerankBaseUrl.trim() || llmBaseUrl.trim(),
+      model: rerankModel.trim(),
+      ...(apiKey || clearRerankKey.value ? { apiKey } : {}),
+      ...(llmApiKey || clearLlmKey.value ? { llmApiKey } : {}),
+    });
+  } catch (err) {
+    rerankTestResult.value = {
+      ok: false,
+      message: err instanceof Error ? err.message : "重排连接测试失败",
+      dimension: null,
+      topScore: null,
+    };
+  } finally {
+    testingRerank.value = false;
   }
 }
 </script>
@@ -208,7 +266,7 @@ async function testEmbedding(): Promise<void> {
       <div>
         <h1 class="text-xl font-semibold">模型设置</h1>
         <p class="text-sm text-muted-foreground">
-          实时编辑对话模型与向量模型地址、密钥和检索参数，保存后立即持久化并热更新生效。
+          配置对话、向量与重排模型及检索参数，保存后立即生效。
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
@@ -407,6 +465,109 @@ async function testEmbedding(): Promise<void> {
           <p class="text-xs text-muted-foreground">
             提示：更换向量模型或首次启用向量检索后，可到「文档管理」对已有文档点击「重建索引」生成新向量。
           </p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader class="pb-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <CardTitle class="text-base">重排模型（Reranker）</CardTitle>
+              <CardDescription>对召回片段重新评分，最高分低于阈值时直接拒答。</CardDescription>
+            </div>
+            <Badge :variant="current?.rerankConfigured ? 'secondary' : 'outline'">
+              {{ current?.rerankConfigured ? "已开启" : "未开启" }}
+            </Badge>
+          </div>
+        </CardHeader>
+        <CardContent class="grid gap-4">
+          <div class="grid gap-1.5">
+            <Label for="rerank-base-url">重排模型地址（留空沿用对话地址）</Label>
+            <Input
+              id="rerank-base-url"
+              v-model="form.rerankBaseUrl"
+              placeholder="https://api.siliconflow.cn/v1"
+            />
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div class="grid gap-1.5">
+              <Label for="rerank-model">重排模型名称</Label>
+              <Input
+                id="rerank-model"
+                v-model="form.rerankModel"
+                placeholder="BAAI/bge-reranker-v2-m3（留空关闭）"
+              />
+            </div>
+
+            <div class="grid gap-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <Label for="rerank-api-key">重排模型 API Key</Label>
+                <button
+                  v-if="current?.rerankApiKeySet && !clearRerankKey"
+                  type="button"
+                  class="text-xs text-muted-foreground underline hover:text-foreground"
+                  @click="clearSavedRerankKey"
+                >
+                  清空独立密钥
+                </button>
+                <span v-else-if="clearRerankKey" class="text-xs text-amber-600">保存后将清空</span>
+              </div>
+              <Input
+                id="rerank-api-key"
+                v-model="form.rerankApiKey"
+                type="password"
+                autocomplete="off"
+                :placeholder="
+                  current?.rerankApiKeySet && !clearRerankKey
+                    ? '已保存 (' + current.rerankApiKeyMasked + ')，留空保持不变'
+                    : '留空则沿用对话模型密钥'
+                "
+                @input="clearRerankKey = false"
+              />
+            </div>
+          </div>
+
+          <div class="grid gap-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <Label for="rerank-min-score">重排置信度阈值</Label>
+              <output for="rerank-min-score" class="text-sm tabular-nums">
+                {{ form.rerankMinScore.toFixed(2) }}
+              </output>
+            </div>
+            <input
+              id="rerank-min-score"
+              v-model.number="form.rerankMinScore"
+              class="w-full accent-primary"
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+            />
+          </div>
+
+          <div class="flex flex-wrap items-center gap-3">
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              :disabled="testingRerank || !form.rerankModel.trim()"
+              @click="testRerank"
+            >
+              <PlugZapIcon class="size-3.5" />
+              {{ testingRerank ? "测试中..." : "测试重排连接" }}
+            </Button>
+            <span
+              v-if="rerankTestResult"
+              class="inline-flex items-center gap-1.5 text-xs"
+              :class="rerankTestResult.ok ? 'text-emerald-600' : 'text-red-600'"
+              role="status"
+            >
+              <CheckCircle2Icon v-if="rerankTestResult.ok" class="size-3.5" />
+              <XCircleIcon v-else class="size-3.5" />
+              {{ rerankTestResult.message }}
+            </span>
+          </div>
         </CardContent>
       </Card>
 

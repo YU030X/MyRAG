@@ -6,6 +6,7 @@ from threading import get_ident
 from myrag import ingestion, retrieval
 from myrag.db import Database
 from myrag.ingestion import ingest_file, reindex_document
+from myrag.llm import LLMRequestError
 from myrag.retrieval import search_chunks
 from myrag.tokenizer import build_fts5_query, tokenize_for_index
 
@@ -61,6 +62,82 @@ def test_keyword_only_fallback_retrieval(make_settings) -> None:
         assert "gpt-4" in res.candidates[0].text
 
     asyncio.run(run())
+
+
+def _seed_rerank_documents(http) -> dict:
+    kb_id = http.post("/api/knowledge-bases", json={"name": "部署手册"}).json()["id"]
+    for name, body in (
+        ("server", "部署流程包含服务器配置。"),
+        ("database", "部署流程要求先迁移数据库。"),
+        ("frontend", "部署流程包含构建前端资源。"),
+    ):
+        response = http.post(
+            f"/api/knowledge-bases/{kb_id}/documents",
+            files={"file": (f"{name}.md", f"# 部署说明\n\n{body}".encode(), "text/markdown")},
+        )
+        assert response.status_code == 201
+    return {"kbIds": [kb_id], "query": "部署流程"}
+
+
+def test_rerank_promotes_candidates_before_limit_and_filters_below_threshold(rerank_client):
+    http, _, fake = rerank_client
+    search = _seed_rerank_documents(http)
+    assert http.put("/api/settings", json={"rerankModel": ""}).status_code == 200
+    baseline = http.post("/api/search", json=search).json()
+    first, second, third = baseline["candidates"]
+    assert baseline["mode"] == "hybrid"
+    assert not baseline["reranked"]
+    assert fake.calls == []
+
+    assert http.put("/api/settings", json={"rerankModel": "test-rerank"}).status_code == 200
+    fake.scores = (0.35, 0.9, 0.2)
+    result = http.post("/api/search", json=search).json()
+    assert result["reranked"] is True
+    assert result["rerankTopScore"] == 0.9
+    assert result["degradedReason"] is None
+    assert [(c["chunkId"], c["rerankScore"]) for c in result["candidates"]] == [
+        (second["chunkId"], 0.9),
+        (first["chunkId"], 0.35),
+    ]
+
+    limited = http.post("/api/search", json={**search, "topK": 1}).json()
+    assert [c["chunkId"] for c in limited["candidates"]] == [second["chunkId"]]
+    query, docs, top_n = fake.calls[-1]
+    assert query == search["query"]
+    assert top_n == 3
+    assert docs == [
+        f"{c['documentTitle']}\n部署说明\n{c['text']}" for c in (first, second, third)
+    ]
+
+
+def test_rerank_and_embedding_failures_degrade_without_interrupting_chat(rerank_client):
+    http, llm, fake = rerank_client
+    search = _seed_rerank_documents(http)
+    assert http.put("/api/settings", json={"rerankModel": ""}).status_code == 200
+    baseline = http.post("/api/search", json=search).json()
+    assert http.put("/api/settings", json={"rerankModel": "test-rerank"}).status_code == 200
+
+    fake.error = LLMRequestError("重排请求超时")
+    response = http.post("/api/search", json=search)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["candidates"] == baseline["candidates"]
+    assert result["reranked"] is False
+    assert result["rerankTopScore"] is None
+    assert "回退 RRF" in result["degradedReason"]
+
+    llm.embedding_enabled = False
+    result = http.post("/api/search", json=search).json()
+    assert result["mode"] == "keyword"
+    assert "回退关键词" in result["degradedReason"]
+    assert "回退 RRF" in result["degradedReason"]
+    conv_id = http.post("/api/conversations", json={"kbIds": search["kbIds"]}).json()["id"]
+    answer = http.post(
+        f"/api/conversations/{conv_id}/messages", json={"question": search["query"]}
+    )
+    assert answer.status_code == 200
+    assert answer.json()["insufficientEvidence"] is False
+    assert len(llm.chat_calls) == 1
 
 
 def test_hybrid_retrieval_with_similarity_threshold(make_settings, monkeypatch) -> None:

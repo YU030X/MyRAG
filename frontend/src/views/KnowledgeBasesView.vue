@@ -2,13 +2,16 @@
 import { storeToRefs } from "pinia";
 import { computed, onMounted, ref } from "vue";
 import {
+  DownloadIcon,
   FolderSyncIcon,
   PencilLineIcon,
   PlusIcon,
   SearchIcon,
   Trash2Icon,
+  UploadIcon,
 } from "@lucide/vue";
 
+import { api } from "@/api/client";
 import { formatSyncSummary, type KnowledgeBase } from "@/api/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -42,6 +45,49 @@ onMounted(() => void kbStore.loadKbs());
 
 const filterText = ref("");
 const draggingKbId = ref("");
+const backupInput = ref<HTMLInputElement | null>(null);
+const importing = ref(false);
+const exporting = ref(false);
+const backupError = ref("");
+const backupNotice = ref("");
+const backupWarnings = ref<string[]>([]);
+
+async function importBackup(event: Event): Promise<void> {
+  const input = event.currentTarget as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file || importing.value) return;
+  importing.value = true;
+  backupError.value = "";
+  backupNotice.value = "";
+  backupWarnings.value = [];
+  try {
+    const result = await api.importKnowledgeBase(file);
+    filterText.value = "";
+    await Promise.all([kbStore.loadKbs(), kbStore.refreshStatus()]);
+    const skipped = result.skippedDocuments ? `，跳过 ${result.skippedDocuments} 篇` : "";
+    backupNotice.value =
+      `已导入「${result.knowledgeBase.name}」的 ${result.importedDocuments} 篇文档${skipped}。`;
+    backupWarnings.value = result.warnings;
+  } catch (err) {
+    backupError.value = err instanceof Error ? err.message : "导入备份失败";
+  } finally {
+    importing.value = false;
+  }
+}
+
+async function exportBackup(kbId: string): Promise<void> {
+  if (exporting.value) return;
+  exporting.value = true;
+  backupError.value = "";
+  try {
+    await api.exportKnowledgeBase(kbId);
+  } catch (err) {
+    backupError.value = err instanceof Error ? err.message : "导出备份失败";
+  } finally {
+    exporting.value = false;
+  }
+}
 
 const filteredKbs = computed(() => {
   const q = filterText.value.trim().toLowerCase();
@@ -177,10 +223,17 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
   <div class="mx-auto flex w-full max-w-[1020px] flex-col gap-5 px-8 pt-7 pb-12">
     <div class="flex flex-wrap items-end justify-between gap-3">
       <h1 class="text-2xl font-semibold tracking-tight">知识库</h1>
-      <Button type="button" @click="openCreate">
-        <PlusIcon class="size-4" />
-        新建知识库
-      </Button>
+      <div class="flex flex-wrap gap-2">
+        <input ref="backupInput" type="file" accept=".zip,application/zip" hidden @change="importBackup" />
+        <Button variant="outline" type="button" :disabled="importing" @click="backupInput?.click()">
+          <UploadIcon class="size-4" />
+          {{ importing ? "导入中…" : "导入备份" }}
+        </Button>
+        <Button type="button" @click="openCreate">
+          <PlusIcon class="size-4" />
+          新建知识库
+        </Button>
+      </div>
     </div>
 
     <div class="flex flex-wrap items-center justify-between gap-3">
@@ -193,6 +246,17 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
 
     <Alert v-if="kbError" variant="destructive">
       <AlertDescription>{{ kbError }}</AlertDescription>
+    </Alert>
+    <Alert v-if="backupError" variant="destructive">
+      <AlertDescription>{{ backupError }}</AlertDescription>
+    </Alert>
+    <Alert v-if="backupNotice" role="status">
+      <AlertDescription>
+        <p>{{ backupNotice }}</p>
+        <ul v-if="backupWarnings.length" class="list-disc pl-5">
+          <li v-for="(warning, index) in backupWarnings" :key="index">{{ warning }}</li>
+        </ul>
+      </AlertDescription>
     </Alert>
 
     <div
@@ -229,6 +293,17 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
             {{ kb.name }}
           </h3>
           <div class="flex shrink-0 gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              type="button"
+              title="导出备份"
+              aria-label="导出备份"
+              :disabled="exporting"
+              @click="exportBackup(kb.id)"
+            >
+              <DownloadIcon class="size-3.5" />
+            </Button>
             <Button
               variant="ghost"
               size="icon-sm"

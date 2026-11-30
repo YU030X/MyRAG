@@ -67,6 +67,13 @@ class KnowledgeBaseOut(ApiModel):
     updated_at: str
 
 
+class KnowledgeBaseImportOut(ApiModel):
+    knowledge_base: KnowledgeBaseOut
+    imported_documents: int
+    skipped_documents: int
+    warnings: list[str] = Field(default_factory=list)
+
+
 class WebIngestRequest(ApiModel):
     url: str = Field(min_length=1, max_length=2000)
     title: str | None = Field(default=None, max_length=200)

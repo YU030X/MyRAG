@@ -87,6 +87,13 @@ export interface KnowledgeBase {
   updatedAt: string;
 }
 
+export interface KnowledgeBaseImportOut {
+  knowledgeBase: KnowledgeBase;
+  importedDocuments: number;
+  skippedDocuments: number;
+  warnings: string[];
+}
+
 export interface KnowledgeBaseInput {
   name: string;
   description?: string;

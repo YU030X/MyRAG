@@ -4,6 +4,7 @@ import type {
   DocumentItem,
   FolderSyncResult,
   KnowledgeBase,
+  KnowledgeBaseImportOut,
   KnowledgeBaseInput,
   MessageItem,
   ModelSettings,
@@ -18,7 +19,7 @@ import type {
   TraceStep,
 } from "./types";
 
-async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
+async function fetchResponse(url: string, init: RequestInit = {}): Promise<Response> {
   const response = await fetch(url, init);
   if (!response.ok) {
     let message = `请求失败 (${response.status})`;
@@ -30,10 +31,30 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
     }
     throw new Error(message);
   }
+  return response;
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetchResponse(url, init);
   if (response.status === 204) {
     return undefined as T;
   }
   return (await response.json()) as T;
+}
+
+async function downloadAttachment(url: string, fallback: string): Promise<void> {
+  const response = await fetchResponse(url);
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  const filename = encoded ? decodeURIComponent(encoded) : fallback;
+  const downloadUrl = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = downloadUrl;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
 }
 
 function jsonInit(method: string, body: unknown): RequestInit {
@@ -63,6 +84,17 @@ export const api = {
     request<KnowledgeBase>(`/api/knowledge-bases/${kbId}`, jsonInit("PATCH", patch)),
   deleteKb: (kbId: string) =>
     request<void>(`/api/knowledge-bases/${kbId}`, { method: "DELETE" }),
+  exportKnowledgeBase: (kbId: string) =>
+    downloadAttachment(`/api/knowledge-bases/${encodeURIComponent(kbId)}/export`, "knowledge-base.zip"),
+  importKnowledgeBase: (file: File, name?: string) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (name !== undefined) form.append("name", name);
+    return request<KnowledgeBaseImportOut>("/api/knowledge-bases/import", {
+      method: "POST",
+      body: form,
+    });
+  },
   syncKnowledgeBase: (kbId: string) =>
     request<FolderSyncResult>(`/api/knowledge-bases/${kbId}/sync`, { method: "POST" }),
   syncKnowledgeBaseAsync: (kbId: string) =>
@@ -116,6 +148,8 @@ export const api = {
 
   // Conversations & Chat
   listConversations: () => request<ConversationItem[]>("/api/conversations"),
+  exportConversationUrl: (convId: string) =>
+    `/api/conversations/${encodeURIComponent(convId)}/export`,
   createConversation: (kbIds: string[], title?: string) =>
     request<ConversationItem>(
       "/api/conversations",
@@ -133,6 +167,10 @@ export const api = {
       jsonInit("POST", { ...filters, question, useRerank: useRerank ?? undefined }),
     ),
 };
+
+export function downloadConversationMarkdown(convId: string): Promise<void> {
+  return downloadAttachment(api.exportConversationUrl(convId), "conversation.md");
+}
 
 export async function pollTask(
   task: TaskOut,

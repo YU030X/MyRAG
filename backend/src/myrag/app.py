@@ -7,12 +7,14 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from anyio import create_task_group
 from anyio.lowlevel import checkpoint
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
 
@@ -55,6 +57,7 @@ from myrag.models import (
     DocumentUpdate,
     FolderSyncResultOut,
     KnowledgeBaseCreate,
+    KnowledgeBaseImportOut,
     KnowledgeBaseOut,
     KnowledgeBaseReindexOut,
     KnowledgeBaseUpdate,
@@ -78,6 +81,13 @@ from myrag.tasks import TaskManager
 
 def _default_frontend_dist() -> Path:
     return Path(__file__).resolve().parents[3] / "frontend" / "dist"
+
+
+def _attachment(filename: str, fallback: str) -> dict[str, str]:
+    return {
+        "Content-Disposition": f'attachment; filename="{fallback}"; '
+        f"filename*=UTF-8''{quote(filename, safe='')}"
+    }
 
 
 def _row_to_conv(row: Any) -> ConversationOut:
@@ -455,9 +465,42 @@ def create_app(
             request.app.state.db, body=body, sync_dir=sync_dir
         )
 
+    @app.post(
+        "/api/knowledge-bases/import",
+        response_model=KnowledgeBaseImportOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def import_kb(
+        request: Request, file: UploadFile = File(...), name: str | None = Form(default=None)
+    ) -> KnowledgeBaseImportOut:
+        if not (file.filename or "").lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="请选择 .zip 备份文件")
+        try:
+            return services.import_knowledge_base_archive(
+                db, request.app.state.settings, file=file.file, name=name
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/knowledge-bases/{kb_id}", response_model=KnowledgeBaseOut)
     async def get_kb(kb_id: str, request: Request) -> KnowledgeBaseOut:
         return services.get_knowledge_base(request.app.state.db, kb_id=kb_id)
+
+    @app.get("/api/knowledge-bases/{kb_id}/export")
+    async def export_kb(kb_id: str) -> StreamingResponse:
+        try:
+            async with indexing() as (settings, _):
+                filename, archive = await asyncio.to_thread(
+                    services.export_knowledge_base_archive, db, settings, kb_id=kb_id
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return StreamingResponse(
+            iter(lambda: archive.read(64 * 1024), b""),
+            media_type="application/zip",
+            headers=_attachment(filename, "knowledge-base.zip"),
+            background=BackgroundTask(archive.close),
+        )
 
     @app.patch("/api/knowledge-bases/{kb_id}", response_model=KnowledgeBaseOut)
     async def update_kb(
@@ -745,6 +788,15 @@ def create_app(
             if row is None:
                 raise NotFoundError("会话不存在")
             conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+
+    @app.get("/api/conversations/{conv_id}/export")
+    def export_conversation(conv_id: str) -> Response:
+        filename, markdown = services.export_conversation_markdown(db, conv_id=conv_id)
+        return Response(
+            content=markdown.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers=_attachment(filename, "conversation.md"),
+        )
 
     @app.get("/api/conversations/{conv_id}/messages", response_model=list[MessageOut])
     async def list_messages(conv_id: str, request: Request) -> list[MessageOut]:

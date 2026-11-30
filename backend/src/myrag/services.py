@@ -1,19 +1,37 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import uuid
+import zipfile
+import zlib
+from pathlib import Path, PurePosixPath
 from sqlite3 import Connection, Row
-from typing import Literal
+from tempfile import SpooledTemporaryFile
+from typing import BinaryIO, Literal
 
+from pydantic import ValidationError
+
+from myrag.chat import format_locator_summary
 from myrag.config import Settings
-from myrag.db import DOCUMENT_PATH_PREFIX_SQL, Database, document_path_prefix_params, utc_now
+from myrag.db import (
+    DOCUMENT_PATH_PREFIX_SQL,
+    Database,
+    decode_document_tags,
+    document_path_prefix_params,
+    utc_now,
+)
 from myrag.ingestion import NotFoundError, normalize_tags, row_to_document
 from myrag.llm import LLMClient, Reranker
 from myrag.models import (
+    ApiModel,
     ChunkContextOut,
     ChunkOut,
+    CitationItem,
     DocumentOut,
     KnowledgeBaseCreate,
+    KnowledgeBaseImportOut,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
     SearchCandidateOut,
@@ -38,6 +56,342 @@ SELECT id, doc_id, chunk_index, heading_path, text, context_prefix, locator_json
        ) AS has_embedding
 FROM chunks AS c
 """
+
+_MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
+_ARCHIVE_BLOCK_BYTES = 64 * 1024
+
+
+class _ArchiveDocument(ApiModel):
+    title: str
+    source_type: str
+    source_url: str | None
+    source_rel_path: str | None
+    tags: list[str]
+    content_hash: str
+    filename: str
+    archive_path: str
+    stored_as_markdown: bool = False
+
+
+class _ArchiveKnowledgeBase(ApiModel):
+    name: str
+    description: str
+
+
+class _ArchiveManifest(ApiModel):
+    version: int
+    exported_at: str
+    knowledge_base: _ArchiveKnowledgeBase
+    documents: list[_ArchiveDocument]
+
+
+def _safe_stem(name: str, fallback: str) -> str:
+    stem = re.sub(r"[^\w.-]+", "_", name).strip("._")
+    stem = stem.encode("utf-8")[:160].decode("utf-8", "ignore").rstrip(" .")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", stem.split(".", 1)[0], re.I):
+        stem = f"_{stem}"
+    return stem or fallback
+
+
+def export_conversation_markdown(db: Database, *, conv_id: str) -> tuple[str, str]:
+    with db.connect() as conn:
+        conversation = conn.execute(
+            "SELECT title, kb_ids_json FROM conversations WHERE id = ?", (conv_id,)
+        ).fetchone()
+        if conversation is None:
+            raise NotFoundError("会话不存在")
+        kb_ids = json.loads(conversation["kb_ids_json"])
+        kb_names = {
+            row["id"]: row["name"]
+            for row in conn.execute(
+                "SELECT id, name FROM knowledge_bases WHERE id IN (SELECT value FROM json_each(?))",
+                (conversation["kb_ids_json"],),
+            )
+        }
+        messages = conn.execute(
+            """
+            SELECT role, content, citations_json
+            FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC
+            """,
+            (conv_id,),
+        ).fetchall()
+
+    title = " ".join((conversation["title"] or "").split()) or "未命名对话"
+    scope = "、".join(kb_names[kb_id] for kb_id in kb_ids if kb_id in kb_names) or "无"
+    sections = [f"# {title}", f"- 知识库：{scope}\n- 导出时间：{utc_now()}"]
+    turn = 0
+    for message in messages:
+        if message["role"] == "user":
+            turn += 1
+            sections.append(f"## 第 {turn} 轮\n\n### 用户提问")
+        else:
+            sections.append("### 助手回答")
+        sections.append(message["content"].strip())
+        if message["role"] == "assistant":
+            citations = [CitationItem(**item) for item in json.loads(message["citations_json"])]
+            if citations:
+                sections.append("#### 引用出处")
+            for item in citations:
+                locator = format_locator_summary(item.locator)
+                excerpt = (item.highlight or item.quote).strip()
+                quote = "".join(f"\n  > {line}" for line in excerpt.splitlines())
+                sections.append(
+                    f"- [{item.display_label}] {item.document_title} · {locator}{quote}"
+                )
+    return f"{_safe_stem(title, 'conversation')}.md", "\n\n".join(sections) + "\n"
+
+
+def _is_env_path(path: str) -> bool:
+    return any(
+        part.lower() == ".env" or part.lower().startswith(".env.")
+        for part in path.replace("\\", "/").split("/")
+    )
+
+
+def _check_archive_secrets(data: bytes, secrets: set[bytes]) -> None:
+    if any(secret in data for secret in secrets):
+        raise ValueError("备份内容包含已配置的 API Key，无法导出")
+
+
+def _write_archive_file(
+    archive: zipfile.ZipFile, archive_path: str, source: Path, secrets: set[bytes], remaining: int
+) -> int:
+    overlap_size = max(map(len, secrets), default=1) - 1
+    tail = b""
+    size = 0
+    with source.open("rb") as original, archive.open(archive_path, "w") as member:
+        while block := original.read(_ARCHIVE_BLOCK_BYTES):
+            size += len(block)
+            if size > remaining:
+                raise ValueError("备份解压后的总大小不能超过 200 MB")
+            data = tail + block
+            _check_archive_secrets(data, secrets)
+            member.write(block)
+            tail = data[-overlap_size:] if overlap_size else b""
+    return size
+
+
+def export_knowledge_base_archive(
+    db: Database, settings: Settings, *, kb_id: str
+) -> tuple[str, BinaryIO]:
+    files_dir = settings.files_dir.resolve()
+    api_keys = (
+        settings.llm_api_key.strip(),
+        settings.embedding_api_key.strip(),
+        settings.rerank_api_key.strip(),
+    )
+    secrets = {key.encode("utf-8") for key in api_keys if key}
+    output = SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+    try:
+        with db.connect() as conn, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            kb = _get_knowledge_base(conn, kb_id)
+            rows = conn.execute(
+                """
+                SELECT id, title, source_type, source_url, source_rel_path, file_path,
+                       tags_json, content_hash
+                FROM documents WHERE kb_id = ? ORDER BY created_at, id
+                """,
+                (kb_id,),
+            )
+            documents = []
+            total = 0
+            for index, row in enumerate(rows, start=1):
+                stored_path = row["file_path"] or ""
+                original_name = Path(stored_path).name.removeprefix(f"{row['id']}_")
+                candidate = (files_dir / stored_path).resolve() if stored_path else None
+                if (
+                    _is_env_path(stored_path)
+                    or _is_env_path(original_name)
+                    or _is_env_path(row["source_rel_path"] or "")
+                    or (candidate is not None and _is_env_path(candidate.name))
+                ):
+                    raise ValueError("备份包含环境配置文件，无法导出")
+                local = (
+                    candidate
+                    if candidate and candidate.is_relative_to(files_dir) and candidate.is_file()
+                    else None
+                )
+                if local:
+                    filename = _safe_stem(original_name, "document")
+                    archive_path = f"files/{index}_{filename}"
+                    total += _write_archive_file(
+                        archive, archive_path, local, secrets, _MAX_ARCHIVE_BYTES - total
+                    )
+                else:
+                    filename = f"{_safe_stem(row['title'], 'document')}.md"
+                    archive_path = f"files/{index}_{filename}"
+                    chunks = conn.execute(
+                        """
+                        SELECT text FROM chunks WHERE doc_id = ? AND chunk_role = 'parent'
+                        ORDER BY chunk_index, rowid
+                        """,
+                        (row["id"],),
+                    )
+                    markdown = "\n\n".join(chunk["text"] for chunk in chunks)
+                    if markdown.strip():
+                        data = (markdown + "\n").encode("utf-8")
+                        total += len(data)
+                        if total > _MAX_ARCHIVE_BYTES:
+                            raise ValueError("备份解压后的总大小不能超过 200 MB")
+                        _check_archive_secrets(data, secrets)
+                        archive.writestr(archive_path, data)
+                document = _ArchiveDocument(
+                    title=row["title"],
+                    source_type=row["source_type"],
+                    source_url=row["source_url"],
+                    source_rel_path=row["source_rel_path"],
+                    tags=decode_document_tags(row["tags_json"]),
+                    content_hash=row["content_hash"],
+                    filename=filename,
+                    archive_path=archive_path,
+                    stored_as_markdown=local is None,
+                )
+                documents.append(document.model_dump(by_alias=True, exclude_defaults=True))
+
+            manifest = {
+                "version": 1,
+                "exportedAt": utc_now(),
+                "knowledgeBase": {"name": kb.name, "description": kb.description},
+                "documents": documents,
+            }
+            manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            if total + len(manifest_text) > _MAX_ARCHIVE_BYTES:
+                raise ValueError("备份解压后的总大小不能超过 200 MB")
+            escaped_secrets = {
+                json.dumps(key, ensure_ascii=False)[1:-1].encode("utf-8")
+                for key in api_keys if key
+            }
+            _check_archive_secrets(manifest_text, secrets | escaped_secrets)
+            archive.writestr("manifest.json", manifest_text)
+        output.seek(0)
+    except BaseException:
+        output.close()
+        raise
+    return f"{_safe_stem(kb.name, 'knowledge-base')}.zip", output
+
+
+def _validate_archive_path(path: str) -> None:
+    if (
+        not path or path.startswith("/") or "\\" in path or ":" in path or "\0" in path
+        or any(part in {"", ".", ".."} for part in path.removesuffix("/").split("/"))
+    ):
+        raise ValueError("ZIP 归档包含不安全的路径")
+
+
+def _load_archive_manifest(archive: zipfile.ZipFile) -> _ArchiveManifest:
+    members: set[str] = set()
+    total = 0
+    for member in archive.infolist():
+        _validate_archive_path(member.orig_filename)
+        if _is_env_path(member.filename):
+            raise ValueError("ZIP 归档包含环境配置文件")
+        if member.filename in members:
+            raise ValueError("ZIP 归档包含重复的文件路径")
+        if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError("ZIP 归档仅支持无压缩或 Deflate 压缩")
+        members.add(member.filename)
+        total += member.file_size
+        if total > _MAX_ARCHIVE_BYTES:
+            raise ValueError("ZIP 解压后的总大小不能超过 200 MB")
+    if "manifest.json" not in members:
+        raise ValueError("ZIP 归档缺少 manifest.json")
+    try:
+        manifest = _ArchiveManifest.model_validate_json(archive.read("manifest.json"), strict=True)
+    except ValidationError as exc:
+        raise ValueError("manifest.json 格式无效") from exc
+    if manifest.version != 1:
+        raise ValueError("不支持的备份版本")
+    document_paths: set[str] = set()
+    for document in manifest.documents:
+        path = document.archive_path
+        _validate_archive_path(path)
+        if _is_env_path(document.filename) or _is_env_path(document.source_rel_path or ""):
+            raise ValueError("ZIP 归档包含环境配置文件")
+        if not path.startswith("files/") or path.endswith("/"):
+            raise ValueError("备份文档路径必须指向 files/ 下的文件")
+        if path in document_paths:
+            raise ValueError("备份文档引用了重复的文件路径")
+        document_paths.add(path)
+    if archive.testzip() is not None:
+        raise ValueError("ZIP 归档校验失败")
+    return manifest
+
+
+def import_knowledge_base_archive(
+    db: Database, settings: Settings, *, file: BinaryIO, name: str | None = None
+) -> KnowledgeBaseImportOut:
+    try:
+        with zipfile.ZipFile(file) as archive:
+            manifest = _load_archive_manifest(archive)
+            return _restore_archive(db, settings, archive, manifest, name)
+    except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error) as exc:
+        raise ValueError("ZIP 归档损坏或无法读取") from exc
+
+
+def _restore_archive(
+    db: Database,
+    settings: Settings,
+    archive: zipfile.ZipFile,
+    manifest: _ArchiveManifest,
+    name: str | None,
+) -> KnowledgeBaseImportOut:
+    body = KnowledgeBaseCreate(
+        name=(name if name is not None else manifest.knowledge_base.name).strip(),
+        description=manifest.knowledge_base.description,
+    )
+    kb_id = str(uuid.uuid4())
+    now = utc_now()
+    directory = settings.files_dir / kb_id
+    directory.mkdir(parents=True)
+    warnings = []
+    documents = []
+    try:
+        for document in manifest.documents:
+            try:
+                member = archive.getinfo(document.archive_path)
+            except KeyError:
+                warnings.append(f"「{document.title}」缺少备份文件，已跳过")
+                continue
+            doc_id = str(uuid.uuid4())
+            filename = _safe_stem(PurePosixPath(document.filename).name, "document")
+            if document.stored_as_markdown and not filename.lower().endswith(".md"):
+                filename += ".md"
+            stored_name = f"{doc_id}_{filename}"
+            with archive.open(member) as source, (directory / stored_name).open("xb") as target:
+                shutil.copyfileobj(source, target, _ARCHIVE_BLOCK_BYTES)
+            documents.append((
+                doc_id, kb_id, document.title,
+                "markdown" if document.stored_as_markdown else document.source_type,
+                document.source_url, document.source_rel_path, f"{kb_id}/{stored_name}",
+                document.content_hash, json.dumps(document.tags, ensure_ascii=False), now, now,
+            ))
+
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO knowledge_bases (id, name, description, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (kb_id, body.name, body.description, now, now),
+            )
+            conn.executemany(
+                """
+                INSERT INTO documents (
+                    id, kb_id, title, source_type, source_url, source_rel_path, file_path,
+                    content_hash, tags_json, status, chunk_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'STALE', 0, ?, ?)
+                """,
+                documents,
+            )
+            knowledge_base = _get_knowledge_base(conn, kb_id)
+    except BaseException:
+        shutil.rmtree(directory)
+        raise
+
+    return KnowledgeBaseImportOut(
+        knowledge_base=knowledge_base,
+        imported_documents=len(documents),
+        skipped_documents=len(warnings),
+        warnings=warnings,
+    )
 
 
 def _row_to_knowledge_base(row: Row) -> KnowledgeBaseOut:

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { BookOpenIcon, CheckIcon, ChevronDownIcon, SearchIcon, SlidersHorizontalIcon } from "@lucide/vue";
+import { BookOpenIcon, CheckIcon, ChevronDownIcon, DownloadIcon, SearchIcon, SlidersHorizontalIcon } from "@lucide/vue";
 
-import { api } from "@/api/client";
+import { api, downloadConversationMarkdown } from "@/api/client";
 import type { DocumentItem, SearchFilters } from "@/api/types";
 import CitationPanel from "@/components/CitationPanel.vue";
 import TraceCard from "@/components/TraceCard.vue";
@@ -35,6 +35,11 @@ const {
 } = storeToRefs(chatStore);
 
 const question = ref("");
+const exporting = ref(false);
+const exportError = ref("");
+watch(activeConversationId, () => {
+  exportError.value = "";
+});
 const selectedKbIds = ref<string[]>([]);
 const kbPopoverOpen = ref(false);
 const kbSearch = ref("");
@@ -249,6 +254,22 @@ function handleMessageClick(event: MouseEvent): void {
   }
 }
 
+async function exportConversation(): Promise<void> {
+  const convId = activeConversationId.value;
+  if (!convId || exporting.value) return;
+  exporting.value = true;
+  exportError.value = "";
+  try {
+    await downloadConversationMarkdown(convId);
+  } catch (err) {
+    if (activeConversationId.value === convId) {
+      exportError.value = err instanceof Error ? err.message : "导出 Markdown 失败";
+    }
+  } finally {
+    exporting.value = false;
+  }
+}
+
 function focusInput(): void {
   chatInputRef.value?.focus();
 }
@@ -260,10 +281,22 @@ defineExpose({ focusInput });
   <div class="relative flex h-full min-h-0 flex-1 overflow-hidden bg-[var(--chat-bg)]">
     <!-- Main chat column -->
     <div class="flex min-w-0 flex-1 flex-col bg-[var(--chat-bg)]">
-      <header class="flex h-[52px] shrink-0 items-center border-b bg-[var(--chat-bg)] px-6">
+      <header class="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b bg-[var(--chat-bg)] px-6">
         <span class="truncate text-sm font-semibold">
           {{ activeConversation?.title || "新对话" }}
         </span>
+        <Button
+          v-if="activeConversation && messages.length > 0"
+          variant="ghost"
+          size="sm"
+          type="button"
+          class="shrink-0 text-muted-foreground"
+          :disabled="exporting"
+          @click="exportConversation"
+        >
+          <DownloadIcon class="size-3.5" />
+          导出 Markdown
+        </Button>
       </header>
 
       <div
@@ -272,6 +305,9 @@ defineExpose({ focusInput });
         @click="handleMessageClick"
       >
         <div class="mx-auto flex w-full max-w-[740px] flex-col gap-6">
+          <Alert v-if="exportError" variant="destructive">
+            <AlertDescription>{{ exportError }}</AlertDescription>
+          </Alert>
           <Alert v-if="status && !status.llmConfigured">
             <AlertDescription class="flex flex-wrap items-center justify-between gap-2">
               <span>尚未配置对话模型密钥，请配置模型地址与 API Key 后再提问。</span>

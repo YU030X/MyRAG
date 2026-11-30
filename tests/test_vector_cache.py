@@ -164,7 +164,7 @@ def test_multi_kb_scores_merge_top_twenty(monkeypatch, tmp_path):
         matrix = rng.standard_normal((25, 4), dtype=np.float32)
         matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
         ids = tuple(f"{kb_id}-{index}" for index in range(len(matrix)))
-        snapshots[kb_id] = retrieval._VectorSnapshot("test", 4, ids, matrix)
+        snapshots[kb_id] = retrieval._VectorSnapshot("test", 4, ids, ids, matrix)
     monkeypatch.setattr(
         retrieval, "_load_embeddings", lambda db, kb_id, model, dim: snapshots[kb_id]
     )

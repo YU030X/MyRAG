@@ -2,7 +2,7 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 
 import { api, askMessageStream } from "@/api/client";
-import type { CitationItem, ConversationItem, MessageItem, TraceStep } from "@/api/types";
+import type { CitationItem, ConversationItem, MessageItem, SearchFilters, TraceStep } from "@/api/types";
 
 export const useChatStore = defineStore("chat", () => {
   const conversations = ref<ConversationItem[]>([]);
@@ -10,6 +10,7 @@ export const useChatStore = defineStore("chat", () => {
   const messages = ref<MessageItem[]>([]);
   const loadingConversations = ref(false);
   const loadingMessages = ref(false);
+  const creatingConversation = ref(false);
 
   const streaming = ref(false);
   const stage = ref<"retrieving" | "generating" | "">("");
@@ -112,20 +113,34 @@ export const useChatStore = defineStore("chat", () => {
     question: string,
     fallbackKbIds: string[],
     useRerank?: boolean | null,
+    filters?: SearchFilters,
   ): Promise<void> {
     const trimmed = question.trim();
-    if (!trimmed || streaming.value || loadingMessages.value) return;
+    if (!trimmed || streaming.value || loadingMessages.value || creatingConversation.value) return;
 
     askError.value = "";
     streamingTrace.value = [];
     let convId = activeConversationId.value;
-    if (!convId) {
+    const conversation = conversations.value.find((item) => item.id === convId);
+    const scopeChanged = conversation && fallbackKbIds.length > 0 && (
+      conversation.kbIds.length !== fallbackKbIds.length ||
+      fallbackKbIds.some((id) => !conversation.kbIds.includes(id))
+    );
+    if (!convId || scopeChanged) {
       if (fallbackKbIds.length === 0) {
         askError.value = "请先创建一个知识库后再提问";
         return;
       }
-      const created = await createConversation(fallbackKbIds);
-      convId = created.id;
+      creatingConversation.value = true;
+      try {
+        const created = await createConversation(fallbackKbIds);
+        convId = created.id;
+      } catch (err) {
+        askError.value = err instanceof Error ? err.message : "创建会话失败";
+        return;
+      } finally {
+        creatingConversation.value = false;
+      }
     }
 
     const tempUserMsg: MessageItem = {
@@ -171,7 +186,7 @@ export const useChatStore = defineStore("chat", () => {
             clearStreaming();
           },
         },
-        { signal: controller.signal, useRerank },
+        { signal: controller.signal, useRerank, filters },
       );
       if (!controller.signal.aborted) await loadConversations();
     } catch (err) {
@@ -205,6 +220,7 @@ export const useChatStore = defineStore("chat", () => {
     messages,
     loadingConversations,
     loadingMessages,
+    creatingConversation,
     streaming,
     stage,
     streamingAnswer,

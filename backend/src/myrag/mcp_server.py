@@ -48,8 +48,12 @@ def create_mcp_server(
         use_rerank: bool | None = None,
         map_to_parent: bool = True,
         expand_adjacent: bool = False,
+        doc_ids: list[str] | None = None,
+        source_types: list[str] | None = None,
+        path_prefix: Annotated[str | None, Field(max_length=500)] = None,
+        tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        """检索指定知识库，返回候选原文、完整定位、各路得分和命中统计。"""
+        """检索指定知识库的证据。可按文档 ID、来源类型、相对目录前缀和标签限定范围。"""
         runtime = get_runtime()
         result = await services.search_knowledge_base(
             db,
@@ -57,6 +61,10 @@ def create_mcp_server(
             runtime.llm_client,
             kb_ids=kb_ids,
             query=query,
+            doc_ids=doc_ids,
+            source_types=source_types,
+            path_prefix=path_prefix,
+            tags=tags,
             top_k=top_k,
             search_mode=mode,
             use_rerank=use_rerank,

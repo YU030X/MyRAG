@@ -79,11 +79,16 @@ class DocumentOut(ApiModel):
     source_type: str
     source_url: str | None = None
     source_rel_path: str | None = None
+    tags: list[str] = Field(default_factory=list)
     status: Literal["INDEXING", "READY", "STALE", "FAILED"]
     error_message: str | None = None
     chunk_count: int
     created_at: str
     updated_at: str
+
+
+class DocumentUpdate(ApiModel):
+    tags: list[str] = Field(default_factory=list, max_length=20)
 
 
 class KnowledgeBaseReindexOut(ApiModel):
@@ -148,7 +153,14 @@ class ChunkContextOut(ApiModel):
     chunks: list[ChunkOut]
 
 
-class SearchRequest(ApiModel):
+class _DocumentScope(ApiModel):
+    doc_ids: list[str] | None = None
+    source_types: list[str] | None = None
+    path_prefix: str | None = Field(default=None, max_length=500)
+    tags: list[str] | None = None
+
+
+class SearchRequest(_DocumentScope):
     kb_ids: list[str] = Field(min_length=1)
     query: str = Field(min_length=1, max_length=4000)
     top_k: int | None = Field(default=None, ge=1, le=20)
@@ -239,7 +251,7 @@ class MessageOut(ApiModel):
     created_at: str
 
 
-class AskRequest(ApiModel):
+class AskRequest(_DocumentScope):
     question: str = Field(min_length=1, max_length=4000)
     use_rerank: bool | None = None
 

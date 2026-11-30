@@ -10,6 +10,7 @@ import type {
   ModelSettingsUpdate,
   ModelTestRequest,
   ModelTestResponse,
+  SearchFilters,
   SearchPayload,
   SearchResponse,
   SystemStatus,
@@ -68,10 +69,14 @@ export const api = {
     request<TaskOut>(`/api/knowledge-bases/${kbId}/sync/async`, { method: "POST" }),
 
   // Documents
-  listDocuments: (kbId: string, q = "") => {
-    const query = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
-    return request<DocumentItem[]>(`/api/knowledge-bases/${kbId}/documents${query}`);
+  listDocuments: (kbId: string, q = "", tag = "") => {
+    const query = new URLSearchParams();
+    if (q.trim()) query.set("q", q.trim());
+    if (tag.trim()) query.set("tag", tag.trim());
+    return request<DocumentItem[]>(`/api/knowledge-bases/${kbId}/documents${query.size ? `?${query}` : ""}`);
   },
+  updateDocumentTags: (docId: string, tags: string[]) =>
+    request<DocumentItem>(`/api/documents/${docId}`, jsonInit("PATCH", { tags })),
   uploadDocument: (kbId: string, file: File, title?: string) => {
     const form = new FormData();
     form.append("file", file);
@@ -122,10 +127,10 @@ export const api = {
     request<void>(`/api/conversations/${convId}`, { method: "DELETE" }),
   listMessages: (convId: string) =>
     request<MessageItem[]>(`/api/conversations/${convId}/messages`),
-  sendMessage: (convId: string, question: string, useRerank?: boolean | null) =>
+  sendMessage: (convId: string, question: string, useRerank?: boolean | null, filters?: SearchFilters) =>
     request<MessageItem>(
       `/api/conversations/${convId}/messages`,
-      jsonInit("POST", useRerank == null ? { question } : { question, useRerank }),
+      jsonInit("POST", { ...filters, question, useRerank: useRerank ?? undefined }),
     ),
 };
 
@@ -154,10 +159,9 @@ export async function askMessageStream(
   convId: string,
   question: string,
   callbacks: StreamCallbacks,
-  options?: { signal?: AbortSignal; useRerank?: boolean | null },
+  options?: { signal?: AbortSignal; useRerank?: boolean | null; filters?: SearchFilters },
 ): Promise<void> {
-  const payload =
-    options?.useRerank == null ? { question } : { question, useRerank: options.useRerank };
+  const payload = { ...options?.filters, question, useRerank: options?.useRerank ?? undefined };
   const response = await fetch(`/api/conversations/${convId}/messages/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

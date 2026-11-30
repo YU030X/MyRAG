@@ -13,7 +13,12 @@ from typing import Any, Literal
 import numpy as np
 
 from myrag.config import Settings
-from myrag.db import Database
+from myrag.db import (
+    DOCUMENT_PATH_PREFIX_SQL,
+    Database,
+    decode_document_tags,
+    document_path_prefix_params,
+)
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError, Reranker
 from myrag.tokenizer import build_fts5_query
 
@@ -40,6 +45,7 @@ class _VectorSnapshot:
     embedding_model: str
     embedding_dim: int
     chunk_ids: tuple[str, ...]
+    doc_ids: tuple[str, ...]
     matrix: np.ndarray
 
 
@@ -77,6 +83,7 @@ class VectorIndexCache:
         embedding_model: str,
         query_vector: list[float],
         min_score: float,
+        allowed_doc_ids: set[str] | None = None,
     ) -> tuple[Literal["hybrid", "keyword"], list[tuple[str, float]]]:
         query = np.asarray(query_vector, dtype=np.float32)
         query = query / (np.linalg.norm(query) or 1.0)
@@ -84,9 +91,20 @@ class VectorIndexCache:
         matches: list[tuple[str, float]] = []
         for kb_id in kb_ids:
             snapshot = self._snapshot(db, kb_id, embedding_model, query.size)
-            if snapshot.chunk_ids:
+            matrix = snapshot.matrix
+            indices = None
+            if allowed_doc_ids is not None:
+                mask = np.fromiter(
+                    (doc_id in allowed_doc_ids for doc_id in snapshot.doc_ids),
+                    dtype=np.bool_,
+                    count=len(snapshot.doc_ids),
+                )
+                if not mask.all():
+                    indices = np.flatnonzero(mask)
+                    matrix = matrix[indices]
+            if matrix.shape[0]:
                 mode = "hybrid"
-                matches.extend(_score_embeddings(snapshot, query, min_score))
+                matches.extend(_score_embeddings(snapshot, matrix, query, min_score, indices))
         matches.sort(key=lambda match: -match[1])
         return mode, matches[:_VECTOR_LIMIT]
 
@@ -135,6 +153,36 @@ def _placeholders(count: int) -> str:
     return ", ".join("?" for _ in range(count))
 
 
+def _allowed_documents(
+    db: Database,
+    kb_ids: list[str],
+    doc_ids: list[str] | None,
+    source_types: list[str] | None,
+    path_prefix: str | None,
+    tags: set[str],
+) -> set[str]:
+    conditions = [f"kb_id IN ({_placeholders(len(kb_ids))})"]
+    params = list(kb_ids)
+    if doc_ids:
+        conditions.append("id IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(doc_ids))
+    if source_types:
+        conditions.append("source_type IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(source_types))
+    if path_prefix:
+        conditions.append(DOCUMENT_PATH_PREFIX_SQL)
+        params.extend(document_path_prefix_params(path_prefix))
+    columns = "id, tags_json" if tags else "id"
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT {columns} FROM documents WHERE {' AND '.join(conditions)}", params
+        ).fetchall()
+    return {
+        row["id"] for row in rows
+        if not tags or any(tag.lower() in tags for tag in decode_document_tags(row["tags_json"]))
+    }
+
+
 async def search_chunks(
     db: Database,
     settings: Settings,
@@ -142,6 +190,10 @@ async def search_chunks(
     *,
     kb_ids: list[str],
     query: str,
+    doc_ids: list[str] | None = None,
+    source_types: list[str] | None = None,
+    path_prefix: str | None = None,
+    tags: list[str] | None = None,
     top_k: int | None = None,
     search_mode: Literal["auto", "hybrid", "keyword", "vector"] = "auto",
     rrf_k: float = 60.0,
@@ -166,11 +218,24 @@ async def search_chunks(
         settings.retrieval_min_score if retrieval_min_score is None else retrieval_min_score
     )
     retrieval_start = perf_counter()
+    allowed_doc_ids = None
+    path_prefix = (path_prefix or "").strip()
+    tag_keys = {tag.strip().lower() for tag in tags or ()}
+    if doc_ids or source_types or path_prefix or tag_keys:
+        allowed_doc_ids = await asyncio.to_thread(
+            _allowed_documents, db, unique_kbs, doc_ids, source_types, path_prefix, tag_keys
+        )
+        if not allowed_doc_ids:
+            return RetrievalOutput(
+                mode=mode,
+                candidates=[],
+                retrieval_ms=int((perf_counter() - retrieval_start) * 1000),
+            )
     embedding_degraded = None
     # 1. FTS5 关键词召回
-    kw_rows = (
-        [] if vector_only else await asyncio.to_thread(_keyword_matches, db, unique_kbs, query)
-    )
+    kw_rows = []
+    if not vector_only:
+        kw_rows = await asyncio.to_thread(_keyword_matches, db, unique_kbs, query, allowed_doc_ids)
 
     # 2. 向量召回。未传缓存时保留无向量则跳过 Embedding 调用的行为。
     vec_rows: list[tuple[str, float]] = []
@@ -193,6 +258,7 @@ async def search_chunks(
                     settings.embedding_model,
                     q_vecs[0],
                     effective_min_vec_score,
+                    allowed_doc_ids,
                 )
 
     if not vector_only:
@@ -297,12 +363,19 @@ async def search_chunks(
     )
 
 
-def _keyword_matches(db: Database, kb_ids: list[str], query: str) -> list[tuple[str, float]]:
+def _keyword_matches(
+    db: Database, kb_ids: list[str], query: str, allowed_doc_ids: set[str] | None = None
+) -> list[tuple[str, float]]:
     fts_query = build_fts5_query(query)
     if not fts_query:
         return []
 
     ph = _placeholders(len(kb_ids))
+    params = [fts_query, *kb_ids]
+    scope_sql = ""
+    if allowed_doc_ids is not None:
+        scope_sql = "AND c.doc_id IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(list(allowed_doc_ids)))
     with db.connect() as conn:
         rows = conn.execute(
             f"""
@@ -313,10 +386,11 @@ def _keyword_matches(db: Database, kb_ids: list[str], query: str) -> list[tuple[
             WHERE chunks_fts MATCH ?
               AND chunks_fts.kb_id IN ({ph})
               AND d.status IN ('READY', 'STALE')
+              {scope_sql}
             ORDER BY bm25(chunks_fts) ASC, c.id ASC
             LIMIT 20
             """,
-            [fts_query, *kb_ids],
+            params,
         ).fetchall()
     return [(r["chunk_id"], float(r["kw_score"])) for r in rows]
 
@@ -331,7 +405,7 @@ def _load_embeddings(db: Database, kb_id: str, model: str, dim: int) -> _VectorS
     source = _EMBEDDING_SOURCE.format(kb_params="?")
     with db.connect() as conn:
         rows = conn.execute(
-            f"SELECT c.id, c.embedding {source} "
+            f"SELECT c.id, c.doc_id, c.embedding {source} "
             "AND c.embedding_dim = ? AND COALESCE(NULLIF(c.embedding_model, ''), ?) = ?",
             (kb_id, dim, model, model),
         ).fetchall()
@@ -346,14 +420,20 @@ def _load_embeddings(db: Database, kb_id: str, model: str, dim: int) -> _VectorS
     else:
         matrix = np.empty((0, dim), dtype=np.float32)
     matrix.setflags(write=False)
-    return _VectorSnapshot(model, dim, tuple(row["id"] for row in rows), matrix)
+    return _VectorSnapshot(
+        model, dim, tuple(row["id"] for row in rows), tuple(row["doc_id"] for row in rows), matrix
+    )
 
 
 def _score_embeddings(
-    snapshot: _VectorSnapshot, query: np.ndarray, min_score: float
+    snapshot: _VectorSnapshot,
+    matrix: np.ndarray,
+    query: np.ndarray,
+    min_score: float,
+    snapshot_indices: np.ndarray | None,
 ) -> list[tuple[str, float]]:
     # 逐行点积，避免矩阵向量乘法启动 BLAS 线程的开销。
-    scores = np.einsum("ij,j->i", snapshot.matrix, query)
+    scores = np.einsum("ij,j->i", matrix, query)
     if scores.size > _VECTOR_LIMIT:
         indices = np.argpartition(scores, -_VECTOR_LIMIT)[-_VECTOR_LIMIT:]
         cutoff = scores[indices].min()
@@ -367,7 +447,8 @@ def _score_embeddings(
     for idx in ranked:
         score = float(scores[idx])
         if score >= min_score:
-            matches.append((snapshot.chunk_ids[idx], score))
+            chunk_index = idx if snapshot_indices is None else snapshot_indices[idx]
+            matches.append((snapshot.chunk_ids[chunk_index], score))
     return matches
 
 

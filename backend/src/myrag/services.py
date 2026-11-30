@@ -6,8 +6,8 @@ from sqlite3 import Connection, Row
 from typing import Literal
 
 from myrag.config import Settings
-from myrag.db import Database, utc_now
-from myrag.ingestion import NotFoundError, row_to_document
+from myrag.db import DOCUMENT_PATH_PREFIX_SQL, Database, document_path_prefix_params, utc_now
+from myrag.ingestion import NotFoundError, normalize_tags, row_to_document
 from myrag.llm import LLMClient, Reranker
 from myrag.models import (
     ChunkContextOut,
@@ -135,22 +135,38 @@ def update_knowledge_base(
         return _get_knowledge_base(conn, kb_id)
 
 
-def list_documents(db: Database, *, kb_id: str, q: str = "") -> list[DocumentOut]:
+def list_documents(
+    db: Database,
+    *,
+    kb_id: str,
+    q: str = "",
+    tag: str = "",
+    source_type: str = "",
+    path_prefix: str = "",
+) -> list[DocumentOut]:
+    conditions = ["kb_id = ?"]
+    params = [kb_id]
+    if keyword := q.strip():
+        conditions.append("title LIKE ?")
+        params.append(f"%{keyword}%")
+    if source := source_type.strip():
+        conditions.append("source_type = ?")
+        params.append(source)
+    if path_prefix.strip():
+        conditions.append(DOCUMENT_PATH_PREFIX_SQL)
+        params.extend(document_path_prefix_params(path_prefix))
     with db.connect() as conn:
         kb = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
         if kb is None:
             raise NotFoundError("知识库不存在")
-        keyword = q.strip()
-        if keyword:
-            rows = conn.execute(
-                "SELECT * FROM documents WHERE kb_id = ? AND title LIKE ? ORDER BY updated_at DESC",
-                (kb_id, f"%{keyword}%"),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM documents WHERE kb_id = ? ORDER BY updated_at DESC", (kb_id,)
-            ).fetchall()
-    return [row_to_document(row) for row in rows]
+        rows = conn.execute(
+            f"SELECT * FROM documents WHERE {' AND '.join(conditions)} ORDER BY updated_at DESC",
+            params,
+        ).fetchall()
+    documents = [row_to_document(row) for row in rows]
+    if needle := tag.strip().lower():
+        return [doc for doc in documents if any(value.lower() == needle for value in doc.tags)]
+    return documents
 
 
 def _get_document(conn: Connection, doc_id: str) -> DocumentOut:
@@ -162,6 +178,16 @@ def _get_document(conn: Connection, doc_id: str) -> DocumentOut:
 
 def get_document(db: Database, *, doc_id: str) -> DocumentOut:
     with db.connect() as conn:
+        return _get_document(conn, doc_id)
+
+
+def update_document_tags(db: Database, *, doc_id: str, tags: list[str]) -> DocumentOut:
+    cleaned = normalize_tags(tags)
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE documents SET tags_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(cleaned, ensure_ascii=False), utc_now(), doc_id),
+        )
         return _get_document(conn, doc_id)
 
 
@@ -219,6 +245,10 @@ async def search_knowledge_base(
     *,
     kb_ids: list[str],
     query: str,
+    doc_ids: list[str] | None = None,
+    source_types: list[str] | None = None,
+    path_prefix: str | None = None,
+    tags: list[str] | None = None,
     top_k: int | None = None,
     search_mode: Literal["auto", "hybrid", "keyword", "vector"] = "auto",
     rrf_k: float | None = None,
@@ -236,6 +266,10 @@ async def search_knowledge_base(
         llm_client,
         kb_ids=kb_ids,
         query=query,
+        doc_ids=doc_ids,
+        source_types=source_types,
+        path_prefix=path_prefix,
+        tags=tags,
         top_k=top_k,
         search_mode=search_mode,
         rrf_k=60.0 if rrf_k is None else rrf_k,

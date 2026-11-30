@@ -69,6 +69,8 @@ uv run python -m myrag
 | 资源模板 | `myrag://kb/{kb_id}/doc/{doc_id}` 返回文档元信息及按原文顺序排列的父切片。 |
 | Prompts 模板 | `summarize_kb_topic(kb_id, topic)` 生成带出处和证据缺口的技术总结指引。`qa_with_citations(question, kb_ids?)` 生成带行内引用的证据问答指引，`kb_ids` 可传入逗号分隔的知识库 ID。 |
 
+`search_knowledge_base` 支持可选的 `doc_ids`、`source_types`、`path_prefix` 和 `tags`。不同条件取交集，同一列表内任一值匹配即可，标签匹配忽略大小写。目录前缀基于同步文档相对路径，例如 `docs/guide/`。REST 搜索和问答请求使用 `docIds`、`sourceTypes`、`pathPrefix` 和 `tags`。
+
 **stdio** 客户端在项目根目录运行以下命令。服务启动时读取 `.env` 和同一数据目录的 SQLite 设置，数据库中的配置优先。
 
 ```powershell

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { BookOpenIcon, CheckIcon, ChevronDownIcon, SearchIcon } from "@lucide/vue";
+import { BookOpenIcon, CheckIcon, ChevronDownIcon, SearchIcon, SlidersHorizontalIcon } from "@lucide/vue";
 
+import { api } from "@/api/client";
+import type { DocumentItem, SearchFilters } from "@/api/types";
 import CitationPanel from "@/components/CitationPanel.vue";
 import TraceCard from "@/components/TraceCard.vue";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -23,6 +25,7 @@ const {
   activeConversationId,
   messages,
   loadingMessages,
+  creatingConversation,
   streaming,
   stage,
   streamingAnswer,
@@ -37,6 +40,14 @@ const kbPopoverOpen = ref(false);
 const kbSearch = ref("");
 const kbPickerRef = ref<HTMLElement | null>(null);
 const kbSearchInputRef = ref<HTMLInputElement | null>(null);
+const filterPopoverOpen = ref(false);
+const filterPickerRef = ref<HTMLElement | null>(null);
+const filterDocuments = ref<DocumentItem[]>([]);
+const filterLoading = ref(false);
+const filterError = ref("");
+const filterDocIds = ref<string[]>([]);
+const filterTags = ref<string[]>([]);
+const pathPrefix = ref("");
 const chatInputRef = ref<HTMLTextAreaElement | null>(null);
 const messageListRef = ref<HTMLElement | null>(null);
 
@@ -46,6 +57,25 @@ const activeConversation = computed(
 
 const effectiveKbIds = computed(() =>
   selectedKbIds.value.length > 0 ? selectedKbIds.value : kbs.value.map((kb) => kb.id),
+);
+const conversationScopeChanged = computed(() => {
+  const saved = activeConversation.value?.kbIds;
+  const selected = effectiveKbIds.value;
+  return saved && (saved.length !== selected.length || selected.some((id) => !saved.includes(id)));
+});
+const kbScopeKey = computed(() => JSON.stringify([...effectiveKbIds.value].sort()));
+const tagOptions = computed(() => {
+  const tags = new Map<string, string>();
+  for (const doc of filterDocuments.value) {
+    for (const tag of doc.tags) {
+      const key = tag.toLowerCase();
+      if (!tags.has(key)) tags.set(key, tag);
+    }
+  }
+  return [...tags].sort(([, left], [, right]) => left.localeCompare(right));
+});
+const filterCount = computed(() =>
+  filterDocIds.value.length + filterTags.value.length + Number(Boolean(pathPrefix.value.trim())),
 );
 
 const selectedKbs = computed(() =>
@@ -62,7 +92,8 @@ const filteredKbs = computed(() => {
 
 const canSend = computed(
   () =>
-    Boolean(question.value.trim()) && !streaming.value && !loadingMessages.value && kbs.value.length > 0,
+    Boolean(question.value.trim()) && !streaming.value && !loadingMessages.value &&
+    !creatingConversation.value && kbs.value.length > 0,
 );
 
 watch(
@@ -79,14 +110,36 @@ watch(
 );
 
 watch(
-  activeConversation,
-  (conv) => {
-    if (conv && conv.kbIds.length > 0) {
-      selectedKbIds.value = [...conv.kbIds];
+  () => activeConversation.value?.kbIds.join(","),
+  () => {
+    if (activeConversation.value?.kbIds.length) {
+      selectedKbIds.value = [...activeConversation.value.kbIds];
     }
   },
   { immediate: true },
 );
+
+watch(kbScopeKey, () => {
+  filterDocIds.value = [];
+  filterTags.value = [];
+  filterDocuments.value = [];
+});
+
+watch([filterPopoverOpen, kbScopeKey], async ([open], _, onCleanup) => {
+  if (!open) return;
+  let current = true;
+  onCleanup(() => { current = false; });
+  filterLoading.value = true;
+  filterError.value = "";
+  try {
+    const lists = await Promise.all(effectiveKbIds.value.map((id) => api.listDocuments(id)));
+    if (current) filterDocuments.value = lists.flat();
+  } catch (err) {
+    if (current) filterError.value = err instanceof Error ? err.message : "加载筛选选项失败";
+  } finally {
+    if (current) filterLoading.value = false;
+  }
+});
 
 watch(
   () => [messages.value.length, streamingAnswer.value, streamingTrace.value.length],
@@ -108,9 +161,21 @@ function syncTextareaHeight(): void {
 function toggleKbPopover(): void {
   kbPopoverOpen.value = !kbPopoverOpen.value;
   if (kbPopoverOpen.value) {
+    filterPopoverOpen.value = false;
     kbSearch.value = "";
     void nextTick(() => kbSearchInputRef.value?.focus());
   }
+}
+
+function toggleFilterPopover(): void {
+  filterPopoverOpen.value = !filterPopoverOpen.value;
+  if (filterPopoverOpen.value) kbPopoverOpen.value = false;
+}
+
+function clearFilters(): void {
+  filterDocIds.value = [];
+  filterTags.value = [];
+  pathPrefix.value = "";
 }
 
 function toggleKbSelection(kbId: string): void {
@@ -124,15 +189,19 @@ function toggleKbSelection(kbId: string): void {
 }
 
 function onDocumentClick(event: MouseEvent): void {
-  if (!kbPopoverOpen.value) return;
-  if (kbPickerRef.value && !kbPickerRef.value.contains(event.target as Node)) {
+  const target = event.target as Node;
+  if (kbPopoverOpen.value && !kbPickerRef.value?.contains(target)) {
     kbPopoverOpen.value = false;
+  }
+  if (filterPopoverOpen.value && !filterPickerRef.value?.contains(target)) {
+    filterPopoverOpen.value = false;
   }
 }
 
 function onDocumentKeydown(event: KeyboardEvent): void {
-  if (event.key === "Escape" && kbPopoverOpen.value) {
+  if (event.key === "Escape") {
     kbPopoverOpen.value = false;
+    filterPopoverOpen.value = false;
   }
 }
 
@@ -151,8 +220,13 @@ async function handleSend(): Promise<void> {
   if (!canSend.value) return;
   question.value = "";
   kbPopoverOpen.value = false;
+  filterPopoverOpen.value = false;
   void nextTick(syncTextareaHeight);
-  await chatStore.sendQuestion(text, effectiveKbIds.value);
+  const filters: SearchFilters = {};
+  if (filterDocIds.value.length) filters.docIds = [...filterDocIds.value];
+  if (filterTags.value.length) filters.tags = [...filterTags.value];
+  if (pathPrefix.value.trim()) filters.pathPrefix = pathPrefix.value.trim();
+  await chatStore.sendQuestion(text, effectiveKbIds.value, undefined, filters);
 }
 
 function handleStop(): void {
@@ -278,15 +352,15 @@ defineExpose({ focusInput });
             v-model="question"
             rows="1"
             placeholder="向本地知识库提问，Enter 发送 / Shift+Enter 换行..."
-            class="max-h-[140px] min-h-[30px] w-full resize-none bg-transparent text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
+            class="max-h-[140px] min-h-[30px] w-full resize-none bg-card text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
             :disabled="streaming"
             @input="syncTextareaHeight"
             @keydown="onInputKeydown"
           />
 
-          <div class="flex items-center justify-between gap-2.5">
+          <div class="relative flex items-center gap-2.5">
             <!-- Searchable Collapsible KB Multi-Select -->
-            <div ref="kbPickerRef" class="relative min-w-0 flex-1">
+            <div ref="kbPickerRef" class="relative min-w-0">
               <button
                 type="button"
                 class="inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-[9px] border px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-[var(--hairline-strong)] hover:bg-secondary hover:text-foreground"
@@ -376,12 +450,87 @@ defineExpose({ focusInput });
                     </span>
                   </button>
                 </div>
+                <p v-if="conversationScopeChanged" class="px-2 py-1 text-xs text-muted-foreground">
+                  更改知识库后，下一条提问将开启新会话。
+                </p>
               </div>
+            </div>
+
+            <div ref="filterPickerRef" class="shrink-0">
+              <button
+                type="button"
+                class="inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
+                :class="{ 'bg-secondary text-foreground': filterCount || filterPopoverOpen }"
+                :aria-expanded="filterPopoverOpen"
+                aria-controls="chat-search-filters"
+                @click="toggleFilterPopover"
+              >
+                <SlidersHorizontalIcon class="size-3.5" />
+                筛选 <span v-if="filterCount" class="tabular-nums">{{ filterCount }}</span>
+              </button>
+
+              <section
+                v-if="filterPopoverOpen"
+                id="chat-search-filters"
+                aria-label="检索筛选"
+                class="absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[50dvh] w-full max-w-[340px] flex-col gap-3 overflow-y-auto rounded-xl border border-[var(--hairline-strong)] bg-card p-3 text-xs shadow-xl"
+              >
+                <div class="flex items-center justify-between">
+                  <span class="font-medium">检索范围</span>
+                  <button
+                    type="button"
+                    :disabled="!filterCount"
+                    class="rounded-full bg-secondary px-2 py-1 disabled:opacity-50"
+                    @click="clearFilters"
+                  >清空</button>
+                </div>
+                <p v-if="filterLoading" role="status" class="text-muted-foreground">正在加载筛选选项…</p>
+                <p v-else-if="filterError" role="alert" class="text-muted-foreground">{{ filterError }}</p>
+                <template v-else>
+                  <fieldset class="min-w-0">
+                    <legend class="mb-1.5 font-medium">标签</legend>
+                    <p v-if="!tagOptions.length" class="text-muted-foreground">暂无标签</p>
+                    <div class="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+                      <label
+                        v-for="[key, tag] in tagOptions"
+                        :key="key"
+                        class="inline-flex max-w-full items-center gap-1.5 rounded-full bg-secondary px-2 py-1"
+                      >
+                        <input v-model="filterTags" type="checkbox" :value="key" />
+                        <span class="break-all">{{ tag }}</span>
+                      </label>
+                    </div>
+                  </fieldset>
+                  <fieldset class="min-w-0">
+                    <legend class="mb-1.5 font-medium">指定文档</legend>
+                    <p v-if="!filterDocuments.length" class="text-muted-foreground">暂无文档</p>
+                    <div class="max-h-32 space-y-1 overflow-y-auto">
+                      <label v-for="doc in filterDocuments" :key="doc.id" class="flex items-center gap-1.5">
+                        <input v-model="filterDocIds" class="shrink-0" type="checkbox" :value="doc.id" />
+                        <span class="truncate" :title="doc.sourceRelPath ?? doc.title">{{ doc.title }}</span>
+                        <span v-if="effectiveKbIds.length > 1" class="ml-auto shrink-0 text-muted-foreground">
+                          {{ kbs.find((kb) => kb.id === doc.kbId)?.name }}
+                        </span>
+                      </label>
+                    </div>
+                  </fieldset>
+                </template>
+                <label class="grid gap-1.5 font-medium">
+                  目录前缀
+                  <input
+                    v-model="pathPrefix"
+                    type="text"
+                    maxlength="500"
+                    placeholder="例如 docs/guide/"
+                    class="h-8 rounded-lg border bg-card px-2 font-normal"
+                  />
+                </label>
+              </section>
             </div>
 
             <button
               type="button"
-              class="composer-send-btn"
+              class="composer-send-btn ml-auto shrink-0"
               :class="{ 'is-ready': streaming || canSend }"
               :disabled="!streaming && !canSend"
               :aria-label="streaming ? '停止生成' : '发送问题'"

@@ -1,12 +1,19 @@
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { computed, ref } from "vue";
 
 import { api, pollTask } from "@/api/client";
 import type { ChunkItem, DocumentItem, TaskOut } from "@/api/types";
 import { useKbStore } from "./kb";
 
 export const useDocumentsStore = defineStore("documents", () => {
-  const documents = ref<DocumentItem[]>([]);
+  const titleMatches = ref<DocumentItem[]>([]);
+  const availableTags = ref<string[]>([]);
+  const tagFilter = ref("");
+  const documents = computed(() => {
+    const key = tagFilter.value.toLowerCase();
+    return key ? titleMatches.value.filter((doc) => doc.tags.some((tag) => tag.toLowerCase() === key))
+      : titleMatches.value;
+  });
   const loading = ref(false);
   const uploading = ref(false);
   const task = ref<TaskOut | null>(null);
@@ -14,6 +21,7 @@ export const useDocumentsStore = defineStore("documents", () => {
   const error = ref("");
   const searchQuery = ref("");
   let loadId = 0;
+  let loadedKbId = "";
 
   const previewDoc = ref<DocumentItem | null>(null);
   const previewChunks = ref<ChunkItem[]>([]);
@@ -21,16 +29,36 @@ export const useDocumentsStore = defineStore("documents", () => {
 
   async function loadDocuments(kbId: string): Promise<void> {
     const id = ++loadId;
+    if (loadedKbId !== kbId) {
+      loadedKbId = kbId;
+      titleMatches.value = [];
+      availableTags.value = [];
+      tagFilter.value = "";
+    }
     if (!kbId) {
-      documents.value = [];
       loading.value = false;
       return;
     }
     loading.value = true;
     error.value = "";
     try {
-      const list = await api.listDocuments(kbId, searchQuery.value);
-      if (id === loadId) documents.value = list;
+      const query = searchQuery.value.trim();
+      const all = api.listDocuments(kbId);
+      const [allDocs, matchingDocs] = await Promise.all([
+        all,
+        query ? api.listDocuments(kbId, query) : all,
+      ]);
+      if (id !== loadId) return;
+      titleMatches.value = matchingDocs;
+      const byKey = new Map<string, string>();
+      for (const doc of allDocs) {
+        for (const tag of doc.tags) {
+          const key = tag.toLowerCase();
+          if (!byKey.has(key)) byKey.set(key, tag);
+        }
+      }
+      availableTags.value = [...byKey.values()].sort((left, right) => left.localeCompare(right));
+      tagFilter.value = byKey.get(tagFilter.value.toLowerCase()) ?? "";
     } catch (err) {
       if (id === loadId) error.value = err instanceof Error ? err.message : "加载文档失败";
     } finally {
@@ -100,6 +128,12 @@ export const useDocumentsStore = defineStore("documents", () => {
     await refreshIndexState();
   }
 
+  async function updateTags(doc: DocumentItem, tags: string[]): Promise<void> {
+    const updated = await api.updateDocumentTags(doc.id, tags);
+    if (previewDoc.value?.id === updated.id) previewDoc.value = updated;
+    if (loadedKbId === doc.kbId) await loadDocuments(doc.kbId);
+  }
+
   async function openChunksPreview(doc: DocumentItem): Promise<void> {
     previewDoc.value = doc;
     previewChunks.value = [];
@@ -118,6 +152,8 @@ export const useDocumentsStore = defineStore("documents", () => {
 
   return {
     documents,
+    availableTags,
+    tagFilter,
     loading,
     uploading,
     task,
@@ -135,6 +171,7 @@ export const useDocumentsStore = defineStore("documents", () => {
     importWebUrl,
     reindex,
     remove,
+    updateTags,
     openChunksPreview,
     closeChunksPreview,
   };

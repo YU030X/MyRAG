@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS documents (
     content_hash TEXT NOT NULL,
     status TEXT NOT NULL,
     error_message TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
     chunk_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -93,10 +95,28 @@ CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id, chunk_index);
 CREATE INDEX IF NOT EXISTS idx_chunks_kb_id ON chunks(kb_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages(conversation_id, created_at);
 """
+DOCUMENT_PATH_PREFIX_SQL = "source_rel_path LIKE ? ESCAPE '!' AND instr(source_rel_path, ?) = 1"
 
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def decode_document_tags(raw: str) -> list[str]:
+    try:
+        tags = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if isinstance(tags, list) and all(isinstance(tag, str) for tag in tags):
+        return tags
+    return []
+
+
+def document_path_prefix_params(path_prefix: str) -> tuple[str, str]:
+    parts = path_prefix.strip().replace("\\", "/").split("/")
+    prefix = "".join(f"{part}/" for part in parts if part and part != ".")
+    escaped = prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return f"{escaped}%", prefix
 
 
 def _retry_busy[T](operation: Callable[[], T]) -> T:
@@ -143,6 +163,10 @@ class Database:
             doc_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
             if "source_rel_path" not in doc_columns:
                 conn.execute("ALTER TABLE documents ADD COLUMN source_rel_path TEXT")
+            if "tags_json" not in doc_columns:
+                conn.execute(
+                    "ALTER TABLE documents ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_documents_kb_rel_path "
                 "ON documents(kb_id, source_rel_path)"

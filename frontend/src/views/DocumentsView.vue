@@ -8,8 +8,10 @@ import {
   GlobeIcon,
   RefreshCwIcon,
   SearchIcon,
+  TagIcon,
   Trash2Icon,
   UploadIcon,
+  XIcon,
 } from "@lucide/vue";
 
 import { formatLocatorText, formatSyncSummary, type DocumentItem, type TaskOut } from "@/api/types";
@@ -42,6 +44,8 @@ const docStore = useDocumentsStore();
 const { kbs, activeKbId } = storeToRefs(kbStore);
 const {
   documents,
+  availableTags,
+  tagFilter,
   uploading,
   task,
   taskRunning,
@@ -83,12 +87,60 @@ const webOpen = ref(false);
 const webUrl = ref("");
 const webTitle = ref("");
 const webError = ref("");
+const tagDoc = ref<DocumentItem | null>(null);
+const draftTags = ref<string[]>([]);
+const tagInput = ref("");
+const tagError = ref("");
+const savingTags = ref(false);
 
 async function refreshCurrentKb(): Promise<void> {
   await docStore.loadDocuments(activeKbId.value);
 }
 
 watch(activeKbId, refreshCurrentKb, { immediate: true });
+
+function editTags(doc: DocumentItem): void {
+  tagDoc.value = doc;
+  draftTags.value = [...doc.tags];
+  tagInput.value = "";
+  tagError.value = "";
+}
+
+function addTags(): boolean {
+  const unique = new Map(draftTags.value.map((tag) => [tag.toLowerCase(), tag]));
+  for (const tag of tagInput.value.split(/[,，\s]+/u).filter(Boolean)) {
+    if (!unique.has(tag.toLowerCase())) unique.set(tag.toLowerCase(), tag);
+  }
+  if ([...unique.values()].some((tag) => [...tag].length > 40)) {
+    tagError.value = "单个标签最多 40 个字符";
+    return false;
+  }
+  if (unique.size > 20) {
+    tagError.value = "最多可设置 20 个标签";
+    return false;
+  }
+  draftTags.value = [...unique.values()];
+  tagInput.value = "";
+  tagError.value = "";
+  return true;
+}
+
+function closeTagEditor(open: boolean): void {
+  if (!open && !savingTags.value) tagDoc.value = null;
+}
+
+async function saveTags(): Promise<void> {
+  if (!tagDoc.value || savingTags.value || !addTags()) return;
+  savingTags.value = true;
+  try {
+    await docStore.updateTags(tagDoc.value, draftTags.value);
+    tagDoc.value = null;
+  } catch (err) {
+    tagError.value = err instanceof Error ? err.message : "保存标签失败";
+  } finally {
+    savingTags.value = false;
+  }
+}
 
 function triggerPicker(): void {
   fileInputRef.value?.click();
@@ -311,14 +363,25 @@ function statusPillClass(status: DocumentItem["status"]): string {
 
     <div class="rounded-[11px] border bg-card p-4 shadow-[0_1px_2px_rgba(23,23,22,0.04)]">
       <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <div class="relative w-full max-w-xs">
-          <SearchIcon class="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
-          <Input
-            v-model="searchQuery"
-            placeholder="按文档标题筛选..."
-            class="pl-9"
-            @keydown.enter="refreshCurrentKb"
-          />
+        <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div class="relative min-w-44 flex-1">
+            <SearchIcon class="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+            <Input
+              v-model="searchQuery"
+              placeholder="按文档标题筛选..."
+              class="bg-card pl-9"
+              @keydown.enter="refreshCurrentKb"
+            />
+          </div>
+          <select
+            v-model="tagFilter"
+            aria-label="按标签筛选"
+            :disabled="!availableTags.length"
+            class="h-9 max-w-40 truncate rounded-[9px] border bg-card px-2.5 text-sm"
+          >
+            <option value="">全部标签</option>
+            <option v-for="tag in availableTags" :key="tag" :value="tag">{{ tag }}</option>
+          </select>
         </div>
         <span v-if="activeKb" class="font-mono text-xs text-muted-foreground">
           {{ activeKb.documentCount }} 篇文档 · {{ activeKb.chunkCount }} 个切片
@@ -338,7 +401,8 @@ function statusPillClass(status: DocumentItem["status"]): string {
         <TableBody>
           <TableRow v-if="documents.length === 0">
             <TableCell colspan="5" class="py-10 text-center text-sm text-muted-foreground">
-              {{ activeKbId ? "该知识库暂无文档。" : "请先在「知识库」页面创建一个知识库。" }}
+              {{ !activeKbId ? "请先在「知识库」页面创建一个知识库。"
+                : searchQuery.trim() || tagFilter ? "没有符合筛选条件的文档。" : "该知识库暂无文档。" }}
             </TableCell>
           </TableRow>
 
@@ -349,6 +413,13 @@ function statusPillClass(status: DocumentItem["status"]): string {
                 <span v-if="doc.sourceRelPath" class="break-all text-xs text-muted-foreground">
                   {{ doc.sourceRelPath }}
                 </span>
+                <div v-if="doc.tags.length" class="mt-1 flex flex-wrap gap-1">
+                  <span
+                    v-for="tag in doc.tags"
+                    :key="tag"
+                    class="max-w-full rounded-full bg-secondary px-2 py-0.5 text-[11px] break-all"
+                  >{{ tag }}</span>
+                </div>
                 <span v-if="doc.errorMessage" class="text-xs text-red-600 dark:text-red-400">
                   {{ doc.errorMessage }}
                 </span>
@@ -372,6 +443,16 @@ function statusPillClass(status: DocumentItem["status"]): string {
             </TableCell>
             <TableCell class="text-right">
               <div class="flex justify-end gap-0.5">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  title="编辑标签"
+                  aria-label="编辑标签"
+                  @click="editTags(doc)"
+                >
+                  <TagIcon class="size-3.5" />
+                </Button>
                 <Button
                   variant="ghost"
                   size="icon-sm"
@@ -413,6 +494,50 @@ function statusPillClass(status: DocumentItem["status"]): string {
         </TableBody>
       </Table>
     </div>
+
+    <Dialog :open="tagDoc !== null" @update:open="closeTagEditor">
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>编辑标签</DialogTitle>
+          <DialogDescription class="break-all">{{ tagDoc?.title }}</DialogDescription>
+        </DialogHeader>
+        <Alert v-if="tagError" variant="destructive">
+          <AlertDescription>{{ tagError }}</AlertDescription>
+        </Alert>
+        <div v-if="draftTags.length" class="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
+          <button
+            v-for="(tag, index) in draftTags"
+            :key="tag"
+            type="button"
+            :aria-label="`移除标签 ${tag}`"
+            :disabled="savingTags"
+            class="inline-flex max-w-full items-center gap-1 rounded-full bg-secondary px-2.5 py-1 text-xs"
+            @click="draftTags.splice(index, 1)"
+          >
+            <span class="break-all">{{ tag }}</span><XIcon class="size-3 shrink-0" />
+          </button>
+        </div>
+        <div class="flex gap-2">
+          <Input
+            v-model="tagInput"
+            aria-label="新标签"
+            placeholder="用逗号或空格分隔"
+            class="bg-card"
+            :disabled="savingTags"
+            @keydown.enter.prevent="addTags"
+          />
+          <Button variant="outline" type="button" :disabled="savingTags || !tagInput.trim()" @click="addTags">
+            添加
+          </Button>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" type="button" :disabled="savingTags" @click="closeTagEditor(false)">
+            取消
+          </Button>
+          <Button type="button" :disabled="savingTags" @click="saveTags">保存</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
 
     <Dialog v-model:open="webOpen">
       <DialogContent>

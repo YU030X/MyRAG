@@ -8,7 +8,7 @@ import re
 import socket
 import stat
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from ipaddress import ip_address
 from pathlib import Path
@@ -20,7 +20,7 @@ import numpy as np
 
 from myrag.chunker import ChunkData, build_child_chunks, chunk_document
 from myrag.config import Settings
-from myrag.db import Database, utc_now
+from myrag.db import Database, decode_document_tags, utc_now
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
 from myrag.models import (
     DocumentOut,
@@ -69,8 +69,21 @@ def format_chunk_model_input(
     return f"{prefix}\n\n{base}" if prefix else base
 
 
-def row_to_document(row: object) -> DocumentOut:
-    r = row  # sqlite3.Row
+def normalize_tags(raw: Sequence[str]) -> list[str]:
+    tags: dict[str, str] = {}
+    for item in raw:
+        tag = item.strip()
+        if not tag:
+            continue
+        if len(tag) > 40:
+            raise ValueError("单个标签最多 40 个字符")
+        tags.setdefault(tag.lower(), tag)
+        if len(tags) > 20:
+            raise ValueError("最多可设置 20 个标签")
+    return list(tags.values())
+
+
+def row_to_document(r: Row) -> DocumentOut:
     return DocumentOut(
         id=r["id"],
         kb_id=r["kb_id"],
@@ -78,6 +91,7 @@ def row_to_document(row: object) -> DocumentOut:
         source_type=r["source_type"],
         source_url=r["source_url"],
         source_rel_path=r["source_rel_path"],
+        tags=decode_document_tags(r["tags_json"]) if "tags_json" in r.keys() else [],
         status=r["status"],
         error_message=r["error_message"],
         chunk_count=r["chunk_count"],

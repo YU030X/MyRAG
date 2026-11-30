@@ -52,6 +52,7 @@ from myrag.models import (
     ConversationOut,
     ConversationUpdate,
     DocumentOut,
+    DocumentUpdate,
     FolderSyncResultOut,
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
@@ -502,8 +503,22 @@ def create_app(
     # --- Documents -----------------------------------------------------------
 
     @app.get("/api/knowledge-bases/{kb_id}/documents", response_model=list[DocumentOut])
-    async def list_documents(kb_id: str, request: Request, q: str = "") -> list[DocumentOut]:
-        return services.list_documents(request.app.state.db, kb_id=kb_id, q=q)
+    async def list_documents(
+        kb_id: str,
+        request: Request,
+        q: str = "",
+        tag: str = "",
+        source_type: str = "",
+        path_prefix: str = "",
+    ) -> list[DocumentOut]:
+        return services.list_documents(
+            request.app.state.db,
+            kb_id=kb_id,
+            q=q,
+            tag=tag,
+            source_type=source_type,
+            path_prefix=path_prefix,
+        )
 
     @app.post(
         "/api/knowledge-bases/{kb_id}/documents",
@@ -565,6 +580,15 @@ def create_app(
     @app.get("/api/documents/{doc_id}", response_model=DocumentOut)
     async def get_document(doc_id: str, request: Request) -> DocumentOut:
         return services.get_document(request.app.state.db, doc_id=doc_id)
+
+    @app.patch("/api/documents/{doc_id}", response_model=DocumentOut)
+    async def update_document(doc_id: str, body: DocumentUpdate, request: Request) -> DocumentOut:
+        try:
+            return services.update_document_tags(
+                request.app.state.db, doc_id=doc_id, tags=body.tags
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/documents/{doc_id}/chunks", response_model=list[ChunkOut])
     async def get_document_chunks(doc_id: str, request: Request) -> list[ChunkOut]:
@@ -628,6 +652,10 @@ def create_app(
             request.app.state.llm_client,
             kb_ids=body.kb_ids,
             query=body.query,
+            doc_ids=body.doc_ids,
+            source_types=body.source_types,
+            path_prefix=body.path_prefix,
+            tags=body.tags,
             top_k=body.top_k,
             search_mode=body.mode,
             rrf_k=body.rrf_k,
@@ -751,6 +779,10 @@ def create_app(
             request.app.state.llm_client,
             conv_id=conv_id,
             question=body.question.strip(),
+            doc_ids=body.doc_ids,
+            source_types=body.source_types,
+            path_prefix=body.path_prefix,
+            tags=body.tags,
             use_rerank=body.use_rerank,
             reranker=request.app.state.reranker,
             vector_cache=request.app.state.vector_cache,
@@ -767,6 +799,10 @@ def create_app(
                 request.app.state.llm_client,
                 conv_id=conv_id,
                 question=body.question.strip(),
+                doc_ids=body.doc_ids,
+                source_types=body.source_types,
+                path_prefix=body.path_prefix,
+                tags=body.tags,
                 use_rerank=body.use_rerank,
                 reranker=request.app.state.reranker,
                 vector_cache=request.app.state.vector_cache,

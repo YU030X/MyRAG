@@ -102,6 +102,7 @@ export interface DocumentItem {
   sourceType: string;
   sourceUrl: string | null;
   sourceRelPath: string | null;
+  tags: string[];
   status: "INDEXING" | "READY" | "STALE" | "FAILED";
   errorMessage: string | null;
   chunkCount: number;
@@ -191,7 +192,14 @@ export interface MessageItem {
   createdAt: string;
 }
 
-export interface SearchPayload {
+export interface SearchFilters {
+  docIds?: string[];
+  sourceTypes?: string[];
+  pathPrefix?: string;
+  tags?: string[];
+}
+
+export interface SearchPayload extends SearchFilters {
   kbIds: string[];
   query: string;
   mode?: "auto" | "hybrid" | "keyword" | "vector";

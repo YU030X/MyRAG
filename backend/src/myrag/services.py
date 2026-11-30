@@ -9,11 +9,11 @@ import zlib
 from pathlib import Path, PurePosixPath
 from sqlite3 import Connection, Row
 from tempfile import SpooledTemporaryFile
-from typing import BinaryIO, Literal
+from typing import Any, BinaryIO, Literal
 
 from pydantic import ValidationError
 
-from myrag.chat import format_locator_summary
+from myrag.chat import format_locator_summary, require_assistant_message
 from myrag.config import Settings
 from myrag.db import (
     DOCUMENT_PATH_PREFIX_SQL,
@@ -34,6 +34,7 @@ from myrag.models import (
     KnowledgeBaseImportOut,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
+    MessageOut,
     SearchCandidateOut,
     SearchResponse,
     SyncSummaryOut,
@@ -139,6 +140,89 @@ def export_conversation_markdown(db: Database, *, conv_id: str) -> tuple[str, st
                     f"- [{item.display_label}] {item.document_title} · {locator}{quote}"
                 )
     return f"{_safe_stem(title, 'conversation')}.md", "\n\n".join(sections) + "\n"
+
+
+def message_from_row(row: Row) -> MessageOut:
+    return MessageOut(
+        id=row["id"],
+        conversation_id=row["conversation_id"],
+        role=row["role"],
+        content=row["content"],
+        citations=json.loads(row["citations_json"]),
+        trace=json.loads(row["trace_json"]),
+        insufficient_evidence=bool(row["insufficient_evidence"]),
+        created_at=row["created_at"],
+        feedback=row["feedback"],
+        feedback_note=row["feedback_note"],
+    )
+
+
+def update_message_feedback(
+    db: Database, *, conv_id: str, msg_id: str, feedback: str | None, note: str | None
+) -> MessageOut:
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_assistant_message(conn, conv_id=conv_id, msg_id=msg_id)
+        row = conn.execute(
+            "UPDATE messages SET feedback = ?, feedback_note = ? WHERE id = ? RETURNING *",
+            (feedback, note if feedback is not None else None, msg_id),
+        ).fetchone()
+        return message_from_row(row)
+
+
+def export_feedback_eval_dataset(
+    db: Database,
+    *,
+    feedback: Literal["retrieval_miss", "helpful", "all"] = "retrieval_miss",
+    kb_id: str | None = None,
+) -> list[dict[str, Any]]:
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT m.id, m.conversation_id, m.citations_json, m.feedback, m.feedback_note,
+                   previous.content AS query
+            FROM messages AS m
+            JOIN conversations AS c ON c.id = m.conversation_id
+            JOIN messages AS previous ON previous.rowid = (
+                SELECT p.rowid FROM messages AS p
+                WHERE p.conversation_id = m.conversation_id
+                  AND (p.created_at, p.rowid) < (m.created_at, m.rowid)
+                ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1
+            )
+            WHERE m.role = 'assistant'
+              AND previous.role = 'user'
+              AND m.feedback IN ('retrieval_miss', 'helpful')
+              AND (:feedback = 'all' OR m.feedback = :feedback)
+              AND (:kb_id IS NULL OR EXISTS (
+                  SELECT 1 FROM json_each(c.kb_ids_json) WHERE value = :kb_id
+              ))
+            ORDER BY m.created_at ASC, m.rowid ASC
+            """,
+            {"feedback": feedback, "kb_id": kb_id},
+        ).fetchall()
+
+    samples = []
+    for index, row in enumerate(rows, start=1):
+        citations = json.loads(row["citations_json"])
+        citation = CitationItem.model_validate(citations[0]) if citations else None
+        snippet = ""
+        if citation is not None:
+            snippet = (citation.highlight or "").strip() or citation.quote.strip()[:200].rstrip()
+        samples.append(
+            {
+                "id": f"fb{index:02d}",
+                "query": row["query"],
+                "expectedDoc": citation.document_title if citation is not None else None,
+                "expectedSnippets": [snippet] if snippet else [],
+                "expectRefusal": False,
+                "category": "feedback",
+                "feedback": row["feedback"],
+                "note": row["feedback_note"],
+                "conversationId": row["conversation_id"],
+                "messageId": row["id"],
+            }
+        )
+    return samples
 
 
 def _is_env_path(path: str) -> bool:

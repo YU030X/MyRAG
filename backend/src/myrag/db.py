@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS messages (
     citations_json TEXT NOT NULL DEFAULT '[]',
     trace_json TEXT NOT NULL DEFAULT '[]',
     insufficient_evidence INTEGER NOT NULL DEFAULT 0,
+    feedback TEXT,
+    feedback_note TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -171,11 +173,14 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_documents_kb_rel_path "
                 "ON documents(kb_id, source_rel_path)"
             )
-            columns = conn.execute("PRAGMA table_info(messages)").fetchall()
-            if not any(column["name"] == "trace_json" for column in columns):
-                conn.execute(
-                    "ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT '[]'"
-                )
+            message_columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+            for column, definition in (
+                ("trace_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("feedback", "TEXT"),
+                ("feedback_note", "TEXT"),
+            ):
+                if column not in message_columns:
+                    conn.execute(f"ALTER TABLE messages ADD COLUMN {column} {definition}")
             chunk_columns = {row["name"] for row in conn.execute("PRAGMA table_info(chunks)")}
             if "parent_id" not in chunk_columns:
                 conn.execute(

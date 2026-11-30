@@ -6,6 +6,7 @@ import type {
   KnowledgeBase,
   KnowledgeBaseImportOut,
   KnowledgeBaseInput,
+  MessageFeedback,
   MessageItem,
   ModelSettings,
   ModelSettingsUpdate,
@@ -166,6 +167,16 @@ export const api = {
       `/api/conversations/${convId}/messages`,
       jsonInit("POST", { ...filters, question, useRerank: useRerank ?? undefined }),
     ),
+  updateMessageFeedback: (convId: string, msgId: string, feedback: MessageFeedback | null, note?: string | null) =>
+    request<MessageItem>(
+      `/api/conversations/${convId}/messages/${msgId}/feedback`,
+      jsonInit("PATCH", { feedback, note }),
+    ),
+  downloadFeedbackEvalDataset: (feedback: MessageFeedback | "all" = "retrieval_miss", kbId?: string) => {
+    const query = new URLSearchParams({ feedback });
+    if (kbId) query.set("kbId", kbId);
+    return downloadAttachment(`/api/feedback/eval-dataset?${query}`, "feedback-eval-dataset.json");
+  },
 };
 
 export function downloadConversationMarkdown(convId: string): Promise<void> {
@@ -193,21 +204,45 @@ export interface StreamCallbacks {
   onError?: (message: string) => void;
 }
 
-export async function askMessageStream(
+export interface RegenerateOptions {
+  useRerank?: boolean | null;
+  filters?: SearchFilters;
+}
+
+interface StreamOptions extends RegenerateOptions {
+  signal?: AbortSignal;
+}
+
+export function askMessageStream(
   convId: string,
   question: string,
   callbacks: StreamCallbacks,
-  options?: { signal?: AbortSignal; useRerank?: boolean | null; filters?: SearchFilters },
+  options?: StreamOptions,
 ): Promise<void> {
-  const payload = { ...options?.filters, question, useRerank: options?.useRerank ?? undefined };
-  const response = await fetch(`/api/conversations/${convId}/messages/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: options?.signal,
-  });
+  return streamMessage(`/api/conversations/${convId}/messages/stream`, { question }, callbacks, options);
+}
 
-  if (!response.ok || !response.body) {
+export function regenerateMessageStream(
+  convId: string,
+  msgId: string,
+  callbacks: StreamCallbacks,
+  options?: StreamOptions,
+): Promise<void> {
+  return streamMessage(
+    `/api/conversations/${convId}/messages/${msgId}/regenerate/stream`, {}, callbacks, options,
+  );
+}
+
+async function streamMessage(
+  url: string,
+  body: { question?: string },
+  callbacks: StreamCallbacks,
+  options?: StreamOptions,
+): Promise<void> {
+  const payload = { ...options?.filters, ...body, useRerank: options?.useRerank ?? undefined };
+  const response = await fetchResponse(url, { ...jsonInit("POST", payload), signal: options?.signal });
+
+  if (!response.body) {
     throw new Error(`请求失败 (${response.status})`);
   }
 

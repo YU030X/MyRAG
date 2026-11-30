@@ -5,8 +5,11 @@ import logging
 import re
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from dataclasses import dataclass
+from sqlite3 import Connection, Row
 from time import perf_counter
-from typing import Any
+from typing import Any, TypedDict, Unpack
 
 from anyio import CancelScope
 from anyio.lowlevel import checkpoint
@@ -291,33 +294,78 @@ def _extract_citations(
     return citations
 
 
-def _load_conversation_and_history(
-    db: Database,
-    conv_id: str,
-) -> tuple[list[str], str | None, list[dict[str, str]]]:
+class InvalidMessageError(ValueError):
+    pass
+
+
+class _RetrievalOptions(TypedDict, total=False):
+    doc_ids: list[str] | None
+    source_types: list[str] | None
+    path_prefix: str | None
+    tags: list[str] | None
+    use_rerank: bool | None
+    reranker: Reranker | None
+    vector_cache: VectorIndexCache | None
+
+
+@dataclass
+class _Turn:
+    conv_id: str
+    kb_ids: list[str]
+    title: str | None
+    question: str
+    history: list[dict[str, str]]
+    msg_id: str | None = None
+
+
+def require_assistant_message(conn: Connection, *, conv_id: str, msg_id: str) -> Row:
+    row = conn.execute(
+        "SELECT rowid, * FROM messages WHERE id = ? AND conversation_id = ?",
+        (msg_id, conv_id),
+    ).fetchone()
+    if row is None:
+        raise NotFoundError("消息不存在")
+    if row["role"] != "assistant":
+        raise InvalidMessageError("仅支持操作助手消息")
+    return row
+
+
+def _load_turn(
+    db: Database, conv_id: str, *, question: str = "", msg_id: str | None = None
+) -> _Turn:
     with db.connect() as conn:
+        conn.execute("BEGIN")
         conv = conn.execute(
             "SELECT id, kb_ids_json, title FROM conversations WHERE id = ?",
             (conv_id,),
         ).fetchone()
         if conv is None:
             raise NotFoundError("会话不存在")
-        kb_ids = json.loads(conv["kb_ids_json"])
+        boundary_sql = ""
+        params: tuple[Any, ...] = (conv_id,)
+        if msg_id is not None:
+            target = require_assistant_message(conn, conv_id=conv_id, msg_id=msg_id)
+            boundary_sql = "AND (created_at, rowid) < (?, ?)"
+            params = (conv_id, target["created_at"], target["rowid"])
         msg_rows = conn.execute(
-            """
+            f"""
             SELECT role, content, insufficient_evidence
             FROM messages
-            WHERE conversation_id = ?
-            ORDER BY created_at ASC
+            WHERE conversation_id = ? {boundary_sql}
+            ORDER BY created_at ASC, rowid ASC
             """,
-            (conv_id,),
+            params,
         ).fetchall()
+    if msg_id is not None:
+        if not msg_rows or msg_rows[-1]["role"] != "user":
+            raise InvalidMessageError("未找到该回答紧邻的用户提问")
+        question = msg_rows.pop()["content"]
     history = [
         {"role": r["role"], "content": r["content"]}
         for r in msg_rows
         if not r["insufficient_evidence"]
     ]
-    return kb_ids, conv["title"], history
+    return _Turn(conv_id, json.loads(conv["kb_ids_json"]), conv["title"], question, history, msg_id)
 
 
 def _persist_turn(
@@ -384,6 +432,62 @@ def _persist_turn(
     )
 
 
+def _persist_answer(
+    db: Database,
+    turn: _Turn,
+    *,
+    answer: str,
+    citations: list[CitationItem],
+    insufficient_evidence: bool,
+    trace: list[TraceStep],
+) -> MessageOut:
+    if turn.msg_id is None:
+        return _persist_turn(
+            db,
+            conv_id=turn.conv_id,
+            current_title=turn.title,
+            question=turn.question,
+            answer=answer,
+            citations=citations,
+            insufficient_evidence=insufficient_evidence,
+            trace=trace,
+        )
+
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            UPDATE messages
+            SET content = ?, citations_json = ?, trace_json = ?, insufficient_evidence = ?,
+                feedback = NULL, feedback_note = NULL
+            WHERE id = ? AND conversation_id = ? AND role = 'assistant'
+            RETURNING created_at
+            """,
+            (
+                answer,
+                json.dumps([c.model_dump(by_alias=True) for c in citations], ensure_ascii=False),
+                json.dumps([s.model_dump(by_alias=True) for s in trace], ensure_ascii=False),
+                int(insufficient_evidence),
+                turn.msg_id,
+                turn.conv_id,
+            ),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("消息不存在")
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?", (utc_now(), turn.conv_id)
+        )
+    return MessageOut(
+        id=turn.msg_id,
+        conversation_id=turn.conv_id,
+        role="assistant",
+        content=answer,
+        citations=citations,
+        trace=trace,
+        insufficient_evidence=insufficient_evidence,
+        created_at=row["created_at"],
+    )
+
+
 def _finalize_answer(
     raw_answer: str, candidates: list[RetrievedChunk]
 ) -> tuple[str, list[CitationItem], bool]:
@@ -406,29 +510,41 @@ async def ask(
     *,
     conv_id: str,
     question: str,
-    doc_ids: list[str] | None = None,
-    source_types: list[str] | None = None,
-    path_prefix: str | None = None,
-    tags: list[str] | None = None,
-    use_rerank: bool | None = None,
-    reranker: Reranker | None = None,
-    vector_cache: VectorIndexCache | None = None,
+    **options: Unpack[_RetrievalOptions],
 ) -> MessageOut:
-    kb_ids, title, history = _load_conversation_and_history(db, conv_id)
+    turn = _load_turn(db, conv_id, question=question)
+    return await _answer(db, settings, llm_client, turn, **options)
+
+
+async def regenerate(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    conv_id: str,
+    msg_id: str,
+    **options: Unpack[_RetrievalOptions],
+) -> MessageOut:
+    turn = _load_turn(db, conv_id, msg_id=msg_id)
+    return await _answer(db, settings, llm_client, turn, **options)
+
+
+async def _answer(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    turn: _Turn,
+    **options: Unpack[_RetrievalOptions],
+) -> MessageOut:
+    question, history = turn.question, turn.history
     search_query, rewrite = await _rewrite_query(llm_client, history, question)
     retrieval = await search_chunks(
         db,
         settings,
         llm_client,
-        kb_ids=kb_ids,
+        kb_ids=turn.kb_ids,
         query=search_query,
-        doc_ids=doc_ids,
-        source_types=source_types,
-        path_prefix=path_prefix,
-        tags=tags,
-        use_rerank=use_rerank,
-        reranker=reranker,
-        vector_cache=vector_cache,
+        **options,
     )
     trace = [rewrite, *_retrieval_steps(retrieval)]
     if retrieval.candidates:
@@ -444,11 +560,9 @@ async def ask(
         answer, citations, insufficient = DEFAULT_REFUSAL_TEXT, [], True
         trace.append(_generation_step(insufficient))
 
-    return _persist_turn(
+    return _persist_answer(
         db,
-        conv_id=conv_id,
-        current_title=title,
-        question=question,
+        turn,
         answer=answer,
         citations=citations,
         insufficient_evidence=insufficient,
@@ -463,20 +577,41 @@ async def ask_stream(
     *,
     conv_id: str,
     question: str,
-    doc_ids: list[str] | None = None,
-    source_types: list[str] | None = None,
-    path_prefix: str | None = None,
-    tags: list[str] | None = None,
-    use_rerank: bool | None = None,
-    reranker: Reranker | None = None,
-    vector_cache: VectorIndexCache | None = None,
+    **options: Unpack[_RetrievalOptions],
 ) -> AsyncGenerator[dict[str, Any], None]:
     try:
-        kb_ids, title, history = _load_conversation_and_history(db, conv_id)
+        turn = _load_turn(db, conv_id, question=question)
     except NotFoundError as exc:
         yield {"event": "error", "data": {"message": str(exc)}}
         return
 
+    async with aclosing(_answer_stream(db, settings, llm_client, turn, **options)) as events:
+        async for item in events:
+            yield item
+
+
+def regenerate_stream(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    *,
+    conv_id: str,
+    msg_id: str,
+    **options: Unpack[_RetrievalOptions],
+) -> AsyncGenerator[dict[str, Any], None]:
+    # Validate before the response sends its HTTP status.
+    turn = _load_turn(db, conv_id, msg_id=msg_id)
+    return _answer_stream(db, settings, llm_client, turn, **options)
+
+
+async def _answer_stream(
+    db: Database,
+    settings: Settings,
+    llm_client: LLMClient,
+    turn: _Turn,
+    **options: Unpack[_RetrievalOptions],
+) -> AsyncGenerator[dict[str, Any], None]:
+    question, history = turn.question, turn.history
     yield {"event": "stage", "data": {"stage": "retrieving"}}
     search_query, rewrite = await _rewrite_query(llm_client, history, question)
     yield {"event": "trace_step", "data": rewrite.model_dump(by_alias=True)}
@@ -484,15 +619,9 @@ async def ask_stream(
         db,
         settings,
         llm_client,
-        kb_ids=kb_ids,
+        kb_ids=turn.kb_ids,
         query=search_query,
-        doc_ids=doc_ids,
-        source_types=source_types,
-        path_prefix=path_prefix,
-        tags=tags,
-        use_rerank=use_rerank,
-        reranker=reranker,
-        vector_cache=vector_cache,
+        **options,
     )
     trace = [rewrite]
     for step in _retrieval_steps(retrieval):
@@ -503,11 +632,9 @@ async def ask_stream(
         trace.append(generate)
         yield {"event": "trace_step", "data": generate.model_dump(by_alias=True)}
         await checkpoint()
-        msg = _persist_turn(
+        msg = _persist_answer(
             db,
-            conv_id=conv_id,
-            current_title=title,
-            question=question,
+            turn,
             answer=DEFAULT_REFUSAL_TEXT,
             citations=[],
             insufficient_evidence=True,
@@ -576,11 +703,9 @@ async def ask_stream(
     trace.append(generate)
     yield {"event": "trace_step", "data": generate.model_dump(by_alias=True)}
     await checkpoint()
-    msg = _persist_turn(
+    msg = _persist_answer(
         db,
-        conv_id=conv_id,
-        current_title=title,
-        question=question,
+        turn,
         answer=answer,
         citations=citations,
         insufficient_evidence=insufficient,

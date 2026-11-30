@@ -4,7 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { BookOpenIcon, CheckIcon, ChevronDownIcon, DownloadIcon, SearchIcon, SlidersHorizontalIcon } from "@lucide/vue";
 
 import { api, downloadConversationMarkdown } from "@/api/client";
-import type { DocumentItem, SearchFilters } from "@/api/types";
+import type { DocumentItem, MessageFeedback, SearchFilters } from "@/api/types";
 import CitationPanel from "@/components/CitationPanel.vue";
 import TraceCard from "@/components/TraceCard.vue";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -27,6 +27,8 @@ const {
   loadingMessages,
   creatingConversation,
   streaming,
+  regeneratingMessageId,
+  feedbackPendingIds,
   stage,
   streamingAnswer,
   streamingTrace,
@@ -36,7 +38,12 @@ const {
 
 const question = ref("");
 const exporting = ref(false);
+const exportingFeedback = ref(false);
 const exportError = ref("");
+const feedbackActions = [
+  { value: "helpful", label: "有用" },
+  { value: "retrieval_miss", label: "检索偏差" },
+] as const satisfies readonly { value: MessageFeedback; label: string }[];
 watch(activeConversationId, () => {
   exportError.value = "";
 });
@@ -147,7 +154,11 @@ watch([filterPopoverOpen, kbScopeKey], async ([open], _, onCleanup) => {
 });
 
 watch(
-  () => [messages.value.length, streamingAnswer.value, streamingTrace.value.length],
+  [
+    () => messages.value.length,
+    () => regeneratingMessageId.value ? "" : streamingAnswer.value,
+    () => regeneratingMessageId.value ? 0 : streamingTrace.value.length,
+  ],
   async () => {
     await nextTick();
     if (messageListRef.value) {
@@ -220,6 +231,14 @@ onBeforeUnmount(() => {
   document.removeEventListener("keydown", onDocumentKeydown);
 });
 
+function currentFilters(): SearchFilters {
+  const filters: SearchFilters = {};
+  if (filterDocIds.value.length) filters.docIds = [...filterDocIds.value];
+  if (filterTags.value.length) filters.tags = [...filterTags.value];
+  if (pathPrefix.value.trim()) filters.pathPrefix = pathPrefix.value.trim();
+  return filters;
+}
+
 async function handleSend(): Promise<void> {
   const text = question.value.trim();
   if (!canSend.value) return;
@@ -227,11 +246,13 @@ async function handleSend(): Promise<void> {
   kbPopoverOpen.value = false;
   filterPopoverOpen.value = false;
   void nextTick(syncTextareaHeight);
-  const filters: SearchFilters = {};
-  if (filterDocIds.value.length) filters.docIds = [...filterDocIds.value];
-  if (filterTags.value.length) filters.tags = [...filterTags.value];
-  if (pathPrefix.value.trim()) filters.pathPrefix = pathPrefix.value.trim();
-  await chatStore.sendQuestion(text, effectiveKbIds.value, undefined, filters);
+  await chatStore.sendQuestion(text, effectiveKbIds.value, undefined, currentFilters());
+}
+
+async function handleRegenerate(msgId: string): Promise<void> {
+  await chatStore.regenerateMessage(msgId, {
+    filters: conversationScopeChanged.value ? undefined : currentFilters(),
+  });
 }
 
 function handleStop(): void {
@@ -270,6 +291,19 @@ async function exportConversation(): Promise<void> {
   }
 }
 
+async function exportFeedbackDataset(): Promise<void> {
+  if (exportingFeedback.value) return;
+  exportingFeedback.value = true;
+  exportError.value = "";
+  try {
+    await api.downloadFeedbackEvalDataset();
+  } catch (err) {
+    exportError.value = err instanceof Error ? err.message : "导出偏差评测集失败";
+  } finally {
+    exportingFeedback.value = false;
+  }
+}
+
 function focusInput(): void {
   chatInputRef.value?.focus();
 }
@@ -285,18 +319,31 @@ defineExpose({ focusInput });
         <span class="truncate text-sm font-semibold">
           {{ activeConversation?.title || "新对话" }}
         </span>
-        <Button
-          v-if="activeConversation && messages.length > 0"
-          variant="ghost"
-          size="sm"
-          type="button"
-          class="shrink-0 text-muted-foreground"
-          :disabled="exporting"
-          @click="exportConversation"
-        >
-          <DownloadIcon class="size-3.5" />
-          导出 Markdown
-        </Button>
+        <div class="flex shrink-0 items-center gap-1">
+          <Button
+            v-if="activeConversation && messages.length > 0"
+            variant="ghost"
+            size="sm"
+            type="button"
+            class="text-muted-foreground"
+            :disabled="exporting"
+            @click="exportConversation"
+          >
+            <DownloadIcon class="size-3.5" />
+            导出 Markdown
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            type="button"
+            class="text-muted-foreground"
+            :disabled="exportingFeedback"
+            @click="exportFeedbackDataset"
+          >
+            <DownloadIcon class="size-3.5" />
+            导出偏差评测集
+          </Button>
+        </div>
       </header>
 
       <div
@@ -334,33 +381,77 @@ defineExpose({ focusInput });
             </div>
 
             <div v-else class="flex flex-col gap-2.5">
-              <TraceCard v-if="msg.trace.length > 0" :trace="msg.trace" />
-              <div
-                v-if="msg.insufficientEvidence"
-                class="rounded-lg border border-amber-300/70 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200"
-              >
-                当前知识库未覆盖该问题或证据不足，请参考以下说明。
-              </div>
-              <div
-                class="markdown-body text-[14.5px] leading-[1.76] text-foreground"
-                v-html="renderMarkdown(msg.content, citationIdMap(msg.citations))"
-              />
-              <div v-if="msg.citations.length > 0" class="flex flex-wrap gap-1.5 pt-0.5">
-                <button
-                  v-for="cite in msg.citations"
-                  :key="cite.citationId"
-                  type="button"
-                  class="inline-flex items-center gap-1.5 rounded-[7px] border bg-card px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
-                  @click="chatStore.openCitation(cite.citationId)"
+              <template v-if="regeneratingMessageId === msg.id">
+                <TraceCard :trace="streamingTrace" live />
+                <div
+                  v-if="streamingAnswer"
+                  class="markdown-body text-[14.5px] leading-[1.76] text-foreground"
+                  v-html="renderMarkdown(streamingAnswer)"
+                />
+              </template>
+              <template v-else>
+                <TraceCard v-if="msg.trace.length > 0" :trace="msg.trace" />
+                <div
+                  v-if="msg.insufficientEvidence"
+                  class="rounded-lg border border-amber-300/70 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200"
                 >
-                  <strong class="font-mono text-[11px] text-foreground">[{{ cite.displayLabel }}]</strong>
-                  <span class="max-w-[200px] truncate">{{ cite.documentTitle }}</span>
+                  当前知识库未覆盖该问题或证据不足，请参考以下说明。
+                </div>
+                <div
+                  class="markdown-body text-[14.5px] leading-[1.76] text-foreground"
+                  v-html="renderMarkdown(msg.content, citationIdMap(msg.citations))"
+                />
+                <div v-if="msg.citations.length > 0" class="flex flex-wrap gap-1.5 pt-0.5">
+                  <button
+                    v-for="cite in msg.citations"
+                    :key="cite.citationId"
+                    type="button"
+                    class="inline-flex items-center gap-1.5 rounded-[7px] border bg-card px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                    @click="chatStore.openCitation(cite.citationId)"
+                  >
+                    <strong class="font-mono text-[11px] text-foreground">[{{ cite.displayLabel }}]</strong>
+                    <span class="max-w-[200px] truncate">{{ cite.documentTitle }}</span>
+                  </button>
+                </div>
+              </template>
+              <div
+                v-if="!msg.id.startsWith('stopped-')"
+                class="flex flex-wrap items-center gap-1 text-xs text-muted-foreground"
+              >
+                <button
+                  v-if="regeneratingMessageId === msg.id"
+                  type="button"
+                  class="rounded-full px-2 py-1 hover:bg-secondary hover:text-foreground"
+                  @click="handleStop"
+                >
+                  停止生成
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="rounded-full px-2 py-1 hover:bg-secondary hover:text-foreground disabled:opacity-50"
+                  :disabled="streaming || loadingMessages || creatingConversation || feedbackPendingIds.has(msg.id)"
+                  @click="handleRegenerate(msg.id)"
+                >
+                  重新生成
+                </button>
+                <button
+                  v-for="action in feedbackActions"
+                  :key="action.value"
+                  type="button"
+                  class="rounded-full px-2 py-1 hover:bg-secondary hover:text-foreground disabled:opacity-50"
+                  :class="{ 'bg-secondary text-foreground': msg.feedback === action.value }"
+                  :aria-pressed="msg.feedback === action.value"
+                  :disabled="regeneratingMessageId === msg.id || feedbackPendingIds.has(msg.id)"
+                  @click="chatStore.setMessageFeedback(msg.id, msg.feedback === action.value ? null : action.value)"
+                >
+                  {{ action.label }}
                 </button>
               </div>
             </div>
           </template>
 
-          <div v-if="stage" class="flex flex-col gap-2.5">
+          <div v-if="stage && !regeneratingMessageId" class="flex flex-col gap-2.5">
             <TraceCard :trace="streamingTrace" live />
             <div
               v-if="streamingAnswer"

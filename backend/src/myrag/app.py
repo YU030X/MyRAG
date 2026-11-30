@@ -6,12 +6,12 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from anyio import create_task_group
 from anyio.lowlevel import checkpoint
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
@@ -19,7 +19,7 @@ from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
 
 from myrag import services
-from myrag.chat import ask, ask_stream
+from myrag.chat import InvalidMessageError, ask, ask_stream, regenerate, regenerate_stream
 from myrag.config import Settings, get_settings, mask_secret
 from myrag.db import Database, utc_now
 from myrag.ingestion import (
@@ -49,7 +49,6 @@ from myrag.mcp_server import create_mcp_server
 from myrag.models import (
     AskRequest,
     ChunkOut,
-    CitationItem,
     ConversationCreate,
     ConversationOut,
     ConversationUpdate,
@@ -61,11 +60,13 @@ from myrag.models import (
     KnowledgeBaseOut,
     KnowledgeBaseReindexOut,
     KnowledgeBaseUpdate,
+    MessageFeedbackRequest,
     MessageOut,
     ModelSettingsOut,
     ModelSettingsUpdate,
     ModelTestRequest,
     ModelTestResponse,
+    RegenerateRequest,
     ReindexTaskRequest,
     SearchRequest,
     SearchResponse,
@@ -160,6 +161,22 @@ class _ChatStreamingResponse(StreamingResponse):
                 tasks.cancel_scope.cancel()
 
 
+def _chat_stream_response(events: AsyncGenerator[dict[str, Any], None]) -> _ChatStreamingResponse:
+    async def event_generator() -> AsyncGenerator[str, None]:
+        async with aclosing(events):
+            try:
+                async for item in events:
+                    yield _format_sse(item["event"], item["data"])
+            except NotFoundError as exc:
+                yield _format_sse("error", {"message": str(exc)})
+
+    return _ChatStreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
@@ -219,6 +236,10 @@ def create_app(
     @app.exception_handler(NotFoundError)
     async def handle_not_found(_req: Request, exc: NotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.exception_handler(InvalidMessageError)
+    async def handle_invalid_message(_req: Request, exc: InvalidMessageError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @app.exception_handler(DuplicateDocumentError)
     async def handle_duplicate(_req: Request, exc: DuplicateDocumentError) -> JSONResponse:
@@ -798,6 +819,17 @@ def create_app(
             headers=_attachment(filename, "conversation.md"),
         )
 
+    @app.get("/api/feedback/eval-dataset")
+    def export_feedback_eval_dataset(
+        feedback: Literal["retrieval_miss", "helpful", "all"] = "retrieval_miss",
+        kb_id: Annotated[str | None, Query(alias="kbId")] = None,
+    ) -> JSONResponse:
+        filename = "feedback-eval-dataset.json"
+        return JSONResponse(
+            services.export_feedback_eval_dataset(db, feedback=feedback, kb_id=kb_id),
+            headers=_attachment(filename, filename),
+        )
+
     @app.get("/api/conversations/{conv_id}/messages", response_model=list[MessageOut])
     async def list_messages(conv_id: str, request: Request) -> list[MessageOut]:
         database: Database = request.app.state.db
@@ -806,22 +838,21 @@ def create_app(
             if conv is None:
                 raise NotFoundError("会话不存在")
             rows = conn.execute(
-                "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
+                """
+                SELECT * FROM messages WHERE conversation_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
                 (conv_id,),
             ).fetchall()
-        return [
-            MessageOut(
-                id=r["id"],
-                conversation_id=r["conversation_id"],
-                role=r["role"],
-                content=r["content"],
-                citations=[CitationItem(**c) for c in json.loads(r["citations_json"])],
-                trace=json.loads(r["trace_json"]),
-                insufficient_evidence=bool(r["insufficient_evidence"]),
-                created_at=r["created_at"],
-            )
-            for r in rows
-        ]
+        return [services.message_from_row(row) for row in rows]
+
+    @app.patch("/api/conversations/{conv_id}/messages/{msg_id}/feedback", response_model=MessageOut)
+    def update_message_feedback(
+        conv_id: str, msg_id: str, body: MessageFeedbackRequest
+    ) -> MessageOut:
+        return services.update_message_feedback(
+            db, conv_id=conv_id, msg_id=msg_id, feedback=body.feedback, note=body.note
+        )
 
     @app.post("/api/conversations/{conv_id}/messages", response_model=MessageOut)
     async def send_message(conv_id: str, body: AskRequest, request: Request) -> MessageOut:
@@ -844,33 +875,60 @@ def create_app(
     async def send_message_stream(
         conv_id: str, body: AskRequest, request: Request
     ) -> StreamingResponse:
-        async def event_generator() -> AsyncGenerator[str, None]:
-            events = ask_stream(
-                request.app.state.db,
-                request.app.state.settings,
-                request.app.state.llm_client,
-                conv_id=conv_id,
-                question=body.question.strip(),
-                doc_ids=body.doc_ids,
-                source_types=body.source_types,
-                path_prefix=body.path_prefix,
-                tags=body.tags,
-                use_rerank=body.use_rerank,
-                reranker=request.app.state.reranker,
-                vector_cache=request.app.state.vector_cache,
-            )
-            async with aclosing(events):
-                try:
-                    async for item in events:
-                        yield _format_sse(item["event"], item["data"])
-                except NotFoundError as exc:
-                    yield _format_sse("error", {"message": str(exc)})
-
-        return _ChatStreamingResponse(
-            event_generator(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        events = ask_stream(
+            request.app.state.db,
+            request.app.state.settings,
+            request.app.state.llm_client,
+            conv_id=conv_id,
+            question=body.question.strip(),
+            doc_ids=body.doc_ids,
+            source_types=body.source_types,
+            path_prefix=body.path_prefix,
+            tags=body.tags,
+            use_rerank=body.use_rerank,
+            reranker=request.app.state.reranker,
+            vector_cache=request.app.state.vector_cache,
         )
+        return _chat_stream_response(events)
+
+    @app.post(
+        "/api/conversations/{conv_id}/messages/{msg_id}/regenerate", response_model=MessageOut
+    )
+    async def regenerate_message(
+        conv_id: str,
+        msg_id: str,
+        request: Request,
+        body: Annotated[RegenerateRequest, Body(default_factory=RegenerateRequest)],
+    ) -> MessageOut:
+        return await regenerate(
+            request.app.state.db,
+            request.app.state.settings,
+            request.app.state.llm_client,
+            conv_id=conv_id,
+            msg_id=msg_id,
+            reranker=request.app.state.reranker,
+            vector_cache=request.app.state.vector_cache,
+            **body.model_dump(),
+        )
+
+    @app.post("/api/conversations/{conv_id}/messages/{msg_id}/regenerate/stream")
+    async def regenerate_message_stream(
+        conv_id: str,
+        msg_id: str,
+        request: Request,
+        body: Annotated[RegenerateRequest, Body(default_factory=RegenerateRequest)],
+    ) -> _ChatStreamingResponse:
+        events = regenerate_stream(
+            request.app.state.db,
+            request.app.state.settings,
+            request.app.state.llm_client,
+            conv_id=conv_id,
+            msg_id=msg_id,
+            reranker=request.app.state.reranker,
+            vector_cache=request.app.state.vector_cache,
+            **body.model_dump(),
+        )
+        return _chat_stream_response(events)
 
     # --- Frontend SPA hosting ------------------------------------------------
 

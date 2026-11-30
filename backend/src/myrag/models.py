@@ -256,11 +256,21 @@ class MessageOut(ApiModel):
     trace: list[TraceStep] = Field(default_factory=list)
     insufficient_evidence: bool
     created_at: str
+    feedback: Literal["helpful", "retrieval_miss"] | None = None
+    feedback_note: str | None = None
 
 
-class AskRequest(_DocumentScope):
-    question: str = Field(min_length=1, max_length=4000)
+class RegenerateRequest(_DocumentScope):
     use_rerank: bool | None = None
+
+
+class AskRequest(RegenerateRequest):
+    question: str = Field(min_length=1, max_length=4000)
+
+
+class MessageFeedbackRequest(ApiModel):
+    feedback: Literal["helpful", "retrieval_miss"] | None = None
+    note: str | None = Field(default=None, max_length=500)
 
 
 class ModelSettingsOut(ApiModel):

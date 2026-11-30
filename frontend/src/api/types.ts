@@ -188,6 +188,8 @@ export interface TraceStep {
   detail: Record<string, unknown>;
 }
 
+export type MessageFeedback = "helpful" | "retrieval_miss";
+
 export interface MessageItem {
   id: string;
   conversationId: string;
@@ -197,6 +199,8 @@ export interface MessageItem {
   trace: TraceStep[];
   insufficientEvidence: boolean;
   createdAt: string;
+  feedback: MessageFeedback | null;
+  feedbackNote: string | null;
 }
 
 export interface SearchFilters {

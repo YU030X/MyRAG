@@ -206,8 +206,8 @@ class QueryEmbeddingClient:
 
 def load_dataset(path: Path = DATASET_PATH) -> list[Sample]:
     samples = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(samples, list) or not samples:
-        raise ValueError("The dataset must contain a non-empty JSON array of samples")
+    if not isinstance(samples, list):
+        raise ValueError("The dataset must contain a JSON array of samples")
     return samples
 
 
@@ -339,6 +339,8 @@ async def run_eval(
         raise ValueError("--rerank-min-score must be between 0 and 1")
 
     samples = load_dataset(dataset)
+    if not samples:
+        raise ValueError("The dataset must contain a non-empty JSON array of samples")
     existing = ReadOnlyDatabase(db) if db is not None else None
     target_kb = _select_kb(existing, kb_id) if existing is not None else "eval"
     results: dict[str, Metrics] = {}

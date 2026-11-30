@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
@@ -15,6 +16,7 @@ from myrag.ingestion import (
     get_sync_root,
     ingest_file,
     list_reindex_documents,
+    record_sync_error,
     reindex_task_document,
     sync_folder,
 )
@@ -25,22 +27,33 @@ from myrag.retrieval import VectorIndexCache
 type _Work = Callable[[], Awaitable[DocumentOut]]
 type _IndexContext = Callable[[], AbstractAsyncContextManager[tuple[Settings, LLMClient]]]
 
+logger = logging.getLogger(__name__)
+
 
 class TaskManager:
     def __init__(
-        self, db: Database, vector_cache: VectorIndexCache, indexing: _IndexContext
+        self, db: Database, vector_cache: VectorIndexCache, indexing: _IndexContext,
+        sync_poll_seconds: float = 30.0,
     ) -> None:
         self._db = db
         self._vector_cache = vector_cache
         self._indexing = indexing
+        self._sync_poll_seconds = sync_poll_seconds
         self._queue: asyncio.Queue[tuple[TaskOut, list[_Work] | None]] = asyncio.Queue()
         self._tasks: dict[str, TaskOut] = {}
         self._worker: asyncio.Task[None] | None = None
+        self._scheduler: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         self._worker = asyncio.create_task(self._run())
+        self._scheduler = asyncio.create_task(self._schedule())
 
     async def stop(self) -> None:
+        if self._scheduler is not None:
+            self._scheduler.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._scheduler
+            self._scheduler = None
         if self._worker is not None:
             self._worker.cancel()
             with suppress(asyncio.CancelledError):
@@ -72,8 +85,59 @@ class TaskManager:
         return self._enqueue("reindex_stale" if stale_only else "reindex_kb", kb_id, items, work)
 
     def enqueue_folder_sync(self, kb_id: str) -> TaskOut:
+        active = self._active_folder_sync(kb_id)
+        if active is not None:
+            return active.model_copy(deep=True)
         get_sync_root(self._db, kb_id)
         return self._enqueue("sync_folder", kb_id, [], None)
+
+    def _active_folder_sync(self, kb_id: str) -> TaskOut | None:
+        return next(
+            (
+                task for task in self._tasks.values()
+                if task.kind == "sync_folder" and task.kb_id == kb_id
+                and task.status in ("PENDING", "RUNNING")
+            ),
+            None,
+        )
+
+    def has_active_sync(self, kb_id: str) -> bool:
+        return self._active_folder_sync(kb_id) is not None
+
+    def enqueue_folder_sync_if_idle(self, kb_id: str) -> TaskOut | None:
+        if self.has_active_sync(kb_id):
+            return None
+        # 由 worker 验证目录并记录错误，启动扫描无需访问同步目录。
+        return self._enqueue("sync_folder", kb_id, [], None)
+
+    def _enqueue_scheduled_syncs(self, *, startup: bool) -> None:
+        try:
+            with self._db.connect() as conn:
+                query = (
+                    "SELECT id FROM knowledge_bases "
+                    "WHERE sync_dir IS NOT NULL AND sync_on_startup = 1"
+                    if startup else
+                    """
+                    SELECT id FROM knowledge_bases
+                    WHERE sync_dir IS NOT NULL AND sync_interval_minutes > 0
+                      AND COALESCE(
+                          julianday('now') >=
+                          julianday(last_synced_at, '+' || sync_interval_minutes || ' minutes'),
+                          1
+                      )
+                    """
+                )
+                rows = conn.execute(query).fetchall()
+            for row in rows:
+                self.enqueue_folder_sync_if_idle(row["id"])
+        except Exception:
+            logger.exception("扫描知识库自动同步计划失败")
+
+    async def _schedule(self) -> None:
+        self._enqueue_scheduled_syncs(startup=True)
+        while True:
+            await asyncio.sleep(self._sync_poll_seconds)
+            self._enqueue_scheduled_syncs(startup=False)
 
     def _enqueue(
         self,
@@ -94,8 +158,6 @@ class TaskManager:
             updated_at=now,
         )
         self._tasks[task.id] = task
-        if len(self._tasks) > 50:
-            del self._tasks[next(iter(self._tasks))]
         self._queue.put_nowait((task, work))
         return task.model_copy(deep=True)
 
@@ -168,6 +230,8 @@ class TaskManager:
                 task.status = "FAILED"
                 raise
             except Exception as exc:
+                if task.kind == "sync_folder" and task.kb_id is not None:
+                    record_sync_error(self._db, task.kb_id, str(exc))
                 item = TaskItemOut(title="同步目录", status="FAILED", error_message=str(exc))
                 task.items.append(item)
                 task.total += 1
@@ -176,6 +240,13 @@ class TaskManager:
             finally:
                 task.updated_at = utc_now()
                 self._queue.task_done()
+                if len(self._tasks) > 50:
+                    finished = [
+                        key for key, tracked in self._tasks.items()
+                        if tracked.status in ("COMPLETED", "FAILED")
+                    ]
+                    for key in finished[:-50]:
+                        del self._tasks[key]
                 # 处理结束后立即释放上传内容。
                 if work is not None:
                     work.clear()

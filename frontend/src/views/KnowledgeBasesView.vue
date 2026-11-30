@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
-import { computed, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import {
   FolderSyncIcon,
   PencilLineIcon,
@@ -9,7 +9,7 @@ import {
   Trash2Icon,
 } from "@lucide/vue";
 
-import type { KnowledgeBase } from "@/api/types";
+import { formatSyncSummary, type KnowledgeBase } from "@/api/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,6 +38,8 @@ const docStore = useDocumentsStore();
 const { kbs, loading, error: kbError } = storeToRefs(kbStore);
 const { taskRunning } = storeToRefs(docStore);
 
+onMounted(() => void kbStore.loadKbs());
+
 const filterText = ref("");
 const draggingKbId = ref("");
 
@@ -55,6 +57,13 @@ const editingKb = ref<KnowledgeBase | null>(null);
 const formName = ref("");
 const formDescription = ref("");
 const formSyncDir = ref("");
+const formSyncInterval = ref(0);
+const formSyncOnStartup = ref(false);
+const syncIntervals = [5, 30, 60];
+const customSyncInterval = computed(() => {
+  const interval = editingKb.value?.syncIntervalMinutes;
+  return interval && !syncIntervals.includes(interval) ? interval : null;
+});
 const formError = ref("");
 const saving = ref(false);
 
@@ -63,6 +72,8 @@ function openCreate(): void {
   formName.value = "";
   formDescription.value = "";
   formSyncDir.value = "";
+  formSyncInterval.value = 0;
+  formSyncOnStartup.value = false;
   formError.value = "";
   dialogOpen.value = true;
 }
@@ -72,6 +83,8 @@ function openEdit(kb: KnowledgeBase): void {
   formName.value = kb.name;
   formDescription.value = kb.description;
   formSyncDir.value = kb.syncDir ?? "";
+  formSyncInterval.value = kb.syncIntervalMinutes ?? 0;
+  formSyncOnStartup.value = kb.syncOnStartup;
   formError.value = "";
   dialogOpen.value = true;
 }
@@ -82,15 +95,20 @@ async function submitForm(): Promise<void> {
   saving.value = true;
   formError.value = "";
   const syncDir = formSyncDir.value.trim() || null;
+  const fields = {
+    name,
+    description: formDescription.value.trim(),
+    syncIntervalMinutes: syncDir ? formSyncInterval.value || null : null,
+    syncOnStartup: Boolean(syncDir && formSyncOnStartup.value),
+  };
   try {
     if (editingKb.value) {
       await kbStore.updateKb(editingKb.value.id, {
-        name,
-        description: formDescription.value.trim(),
+        ...fields,
         ...(syncDir === editingKb.value.syncDir ? {} : { syncDir }),
       });
     } else {
-      await kbStore.createKb(name, formDescription.value.trim(), syncDir);
+      await kbStore.createKb({ ...fields, syncDir });
     }
     dialogOpen.value = false;
   } catch (err) {
@@ -242,6 +260,22 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
           <span class="truncate" :title="kb.syncDir">{{ kb.syncDir }}</span>
         </div>
 
+        <div v-if="kb.syncDir" class="flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+          <span class="rounded-full bg-secondary px-2 py-0.5">
+            {{ kb.syncIntervalMinutes ? `每 ${kb.syncIntervalMinutes} 分钟同步` : "定时同步关闭" }}
+          </span>
+          <span v-if="kb.syncOnStartup" class="rounded-full bg-secondary px-2 py-0.5">
+            启动时同步
+          </span>
+        </div>
+        <p
+          v-if="kb.syncDir && kb.lastSyncSummary"
+          class="text-xs text-muted-foreground"
+          :title="kb.lastSyncSummary.error ?? undefined"
+        >
+          {{ formatSyncSummary(kb.lastSyncSummary) }}
+        </p>
+
         <div class="flex flex-wrap gap-1.5">
           <span class="rounded-md bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
             {{ kb.documentCount }} 篇文档
@@ -286,19 +320,41 @@ function onCardDrop(event: DragEvent, kb: KnowledgeBase): void {
           </Alert>
           <div class="grid gap-1.5">
             <Label for="kb-name">名称</Label>
-            <Input id="kb-name" v-model="formName" placeholder="例如：技术笔记 / 项目文档" maxlength="100" />
+            <Input id="kb-name" v-model="formName" placeholder="例如：技术笔记 / 项目文档" maxlength="100" class="bg-card" />
           </div>
           <div class="grid gap-1.5">
             <Label for="kb-desc">说明（可选）</Label>
-            <Textarea id="kb-desc" v-model="formDescription" rows="3" maxlength="500" />
+            <Textarea id="kb-desc" v-model="formDescription" rows="3" maxlength="500" class="bg-card" />
           </div>
           <div class="grid gap-1.5">
             <Label for="kb-sync-dir">本地同步目录（可选）</Label>
-            <Input id="kb-sync-dir" v-model="formSyncDir" maxlength="1000" aria-describedby="kb-sync-dir-help" />
+            <Input id="kb-sync-dir" v-model="formSyncDir" maxlength="1000" aria-describedby="kb-sync-dir-help" class="bg-card" />
             <p id="kb-sync-dir-help" class="text-xs text-muted-foreground">
               留空则不绑定。填写本机文件夹路径后，即可一键增量同步。
             </p>
           </div>
+          <template v-if="formSyncDir.trim()">
+            <div class="grid gap-1.5">
+              <Label for="kb-sync-interval">自动同步间隔</Label>
+              <select
+                id="kb-sync-interval"
+                v-model="formSyncInterval"
+                class="h-9 rounded-md border border-input bg-card px-3 text-sm"
+              >
+                <option :value="0">关闭</option>
+                <option v-for="minutes in syncIntervals" :key="minutes" :value="minutes">
+                  每 {{ minutes }} 分钟
+                </option>
+                <option v-if="customSyncInterval !== null" :value="customSyncInterval">
+                  每 {{ customSyncInterval }} 分钟
+                </option>
+              </select>
+            </div>
+            <div class="flex items-center gap-2">
+              <input id="kb-sync-on-startup" v-model="formSyncOnStartup" type="checkbox" />
+              <Label for="kb-sync-on-startup">服务启动时自动同步</Label>
+            </div>
+          </template>
         </div>
         <DialogFooter>
           <Button variant="outline" type="button" @click="dialogOpen = false">取消</Button>

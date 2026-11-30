@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import socket
 import stat
@@ -11,7 +12,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from ipaddress import ip_address
 from pathlib import Path
-from sqlite3 import Connection, Row
+from sqlite3 import Connection, Error, Row
 from typing import Literal
 
 import httpx
@@ -21,10 +22,18 @@ from myrag.chunker import ChunkData, build_child_chunks, chunk_document
 from myrag.config import Settings
 from myrag.db import Database, utc_now
 from myrag.llm import LLMClient, LLMNotConfiguredError, LLMRequestError
-from myrag.models import DocumentOut, FolderSyncResultOut, KnowledgeBaseReindexOut, TaskItemOut
+from myrag.models import (
+    DocumentOut,
+    FolderSyncResultOut,
+    KnowledgeBaseReindexOut,
+    SyncSummaryOut,
+    TaskItemOut,
+)
 from myrag.parsers import FILE_PARSERS, ParseError, parse_file_bytes, parse_html
 from myrag.retrieval import VectorIndexCache
 from myrag.tokenizer import tokenize_for_index
+
+logger = logging.getLogger(__name__)
 
 
 class NotFoundError(Exception):
@@ -668,7 +677,29 @@ async def sync_folder(
             errors.append(f"{item.title}: {item.error_message}")
         if on_item is not None:
             on_item(item)
+    summary = SyncSummaryOut(
+        **counts,
+        status="partial" if counts["failed"] else "ok",
+        error=errors[0] if errors else None,
+    )
+    _record_sync_summary(db, kb_id, summary)
     return FolderSyncResultOut(kb_id=kb_id, sync_dir=str(root), errors=errors, **counts)
+
+
+def _record_sync_summary(db: Database, kb_id: str, summary: SyncSummaryOut) -> None:
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE knowledge_bases SET last_synced_at = ?, last_sync_summary_json = ? "
+            "WHERE id = ?",
+            (utc_now(), summary.model_dump_json(), kb_id),
+        )
+
+
+def record_sync_error(db: Database, kb_id: str, message: str) -> None:
+    try:
+        _record_sync_summary(db, kb_id, SyncSummaryOut(status="error", error=message))
+    except Error:
+        logger.exception("无法保存知识库 %s 的同步错误", kb_id)
 
 
 async def _resolve_public_web_addresses(url: httpx.URL) -> list[str]:

@@ -3,19 +3,26 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
+from datetime import UTC, datetime, timedelta
 from threading import Event
+from time import monotonic, sleep
 
 import pytest
+from fastapi.testclient import TestClient
 from myrag import ingestion
+from myrag.app import create_app
 from myrag.db import SCHEMA_SQL, Database
 
+from tests.conftest import FakeLLMClient
 from tests.test_tasks_and_stale import wait_for_task
 
 KB_URL = "/api/knowledge-bases"
 
 
-def create_kb(http, root=None):
-    response = http.post(KB_URL, json={"name": "目录资料", "syncDir": str(root) if root else None})
+def create_kb(http, root=None, **schedule):
+    response = http.post(
+        KB_URL, json={"name": "目录资料", "syncDir": str(root) if root else None, **schedule}
+    )
     assert response.status_code == 201
     return f"{KB_URL}/{response.json()['id']}"
 
@@ -36,6 +43,12 @@ def counts(result):
     return tuple(result[field] for field in ("added", "updated", "deleted", "unchanged", "failed"))
 
 
+def sync_summary(http, kb_url):
+    kb = http.get(kb_url).json()
+    assert datetime.fromisoformat(kb["lastSyncedAt"]).utcoffset() == timedelta(0)
+    return kb["lastSyncSummary"]
+
+
 def search(http, kb_id, query, mode="keyword"):
     response = http.post("/api/search", json={"kbIds": [kb_id], "query": query, "mode": mode})
     assert response.status_code == 200
@@ -44,9 +57,16 @@ def search(http, kb_id, query, mode="keyword"):
 
 def test_folder_columns_migrate_existing_database(tmp_path):
     path = tmp_path / "legacy.db"
-    legacy_schema = SCHEMA_SQL.replace("    sync_dir TEXT,\n", "").replace(
-        "    source_rel_path TEXT,\n", ""
+    legacy_kb_columns = (
+        "sync_dir TEXT",
+        "sync_interval_minutes INTEGER",
+        "sync_on_startup INTEGER NOT NULL DEFAULT 0",
+        "last_synced_at TEXT",
+        "last_sync_summary_json TEXT",
     )
+    legacy_schema = SCHEMA_SQL.replace("    source_rel_path TEXT,\n", "")
+    for column in legacy_kb_columns:
+        legacy_schema = legacy_schema.replace(f"    {column},\n", "")
     with sqlite3.connect(path) as conn:
         conn.executescript(legacy_schema)
         conn.execute("INSERT INTO knowledge_bases VALUES ('kb', '原知识库', '', 'now', 'now')")
@@ -59,10 +79,21 @@ def test_folder_columns_migrate_existing_database(tmp_path):
     db.init_schema()
     db.init_schema()
     with db.connect() as conn:
-        assert tuple(conn.execute("SELECT name, sync_dir FROM knowledge_bases").fetchone()) == (
-            "原知识库",
-            None,
-        )
+        columns = {
+            row["name"]: (row["type"], row["notnull"], row["dflt_value"])
+            for row in conn.execute("PRAGMA table_info(knowledge_bases)")
+        }
+        assert columns.items() >= {
+            "sync_interval_minutes": ("INTEGER", 0, None),
+            "sync_on_startup": ("INTEGER", 1, "0"),
+            "last_synced_at": ("TEXT", 0, None),
+            "last_sync_summary_json": ("TEXT", 0, None),
+        }.items()
+        row = conn.execute(
+            "SELECT name, sync_dir, sync_interval_minutes, sync_on_startup, "
+            "last_synced_at, last_sync_summary_json FROM knowledge_bases"
+        ).fetchone()
+        assert tuple(row) == ("原知识库", None, None, 0, None, None)
         assert tuple(conn.execute("SELECT title, source_rel_path FROM documents").fetchone()) == (
             "原文档",
             None,
@@ -102,6 +133,38 @@ def test_create_update_clear_and_validate_sync_dir(client, tmp_path):
     assert http.get(KB_URL).json()[0]["syncDir"] is None
 
 
+def test_folder_sync_schedule_settings(client, tmp_path):
+    http, _ = client
+
+    def schedule(kb):
+        return kb["syncIntervalMinutes"], kb["syncOnStartup"]
+
+    without_dir = create_kb(http, syncIntervalMinutes=5, syncOnStartup=True)
+    assert schedule(http.get(without_dir).json()) == (None, False)
+    disabled = create_kb(http, tmp_path, syncIntervalMinutes=0)
+    assert schedule(http.get(disabled).json()) == (None, False)
+    kb_url = create_kb(http, tmp_path, syncIntervalMinutes=5, syncOnStartup=True)
+    kb = http.get(kb_url).json()
+    assert schedule(kb) == (5, True)
+    assert kb["lastSyncedAt"] is kb["lastSyncSummary"] is None
+    assert schedule(http.patch(kb_url, json={"name": "新名称"}).json()) == (5, True)
+    assert schedule(http.patch(kb_url, json={"syncIntervalMinutes": 0}).json()) == (None, True)
+    assert schedule(http.patch(kb_url, json={"syncIntervalMinutes": 1440}).json()) == (1440, True)
+    for invalid in (-1, 1441):
+        assert http.patch(kb_url, json={"syncIntervalMinutes": invalid}).status_code == 422
+    assert schedule(http.patch(kb_url, json={"syncOnStartup": False}).json()) == (1440, False)
+    assert schedule(http.patch(kb_url, json={"syncOnStartup": True}).json()) == (1440, True)
+    assert schedule(http.patch(kb_url, json={"syncIntervalMinutes": None}).json()) == (None, True)
+    assert schedule(http.patch(kb_url, json={"syncOnStartup": None}).json()) == (None, False)
+    enabled = http.patch(kb_url, json={"syncIntervalMinutes": 30, "syncOnStartup": True}).json()
+    assert schedule(enabled) == (30, True)
+    cleared = http.patch(kb_url, json={"syncDir": " "}).json()
+    assert cleared["syncDir"] is None
+    assert schedule(cleared) == (None, False)
+    listed = next(item for item in http.get(KB_URL).json() if item["id"] == kb["id"])
+    assert listed == cleared
+
+
 def test_recursive_import_and_unchanged_skip_embedding(client, tmp_path, monkeypatch):
     http, llm = client
     root = tmp_path / "source"
@@ -118,6 +181,8 @@ def test_recursive_import_and_unchanged_skip_embedding(client, tmp_path, monkeyp
     assert first["syncDir"] == str(root.resolve())
     assert counts(first) == (2, 0, 0, 0, 0)
     assert first["errors"] == []
+    summary = sync_summary(http, kb_url)
+    assert (summary["status"], counts(summary), summary["error"]) == ("ok", counts(first), None)
     original = documents(http, kb_url)
     assert set(original) == {"notes/arch.md", "readme.TXT"}
     assert all(doc["status"] == "READY" for doc in original.values())
@@ -192,6 +257,9 @@ def test_async_folder_sync_returns_before_scan_and_tracks_progress(client, tmp_p
     root.mkdir()
     (root / "notes.txt").write_text("报销说明。", encoding="utf-8")
     kb_url = create_kb(http, root)
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    other_kb_url = create_kb(http, empty_root)
     scan_entered, scan_release = Event(), Event()
     entered, release = Event(), Event()
     plan = ingestion._plan_folder_sync
@@ -223,18 +291,39 @@ def test_async_folder_sync_returns_before_scan_and_tracks_progress(client, tmp_p
         running = http.get(f"/api/tasks/{queued['id']}").json()
         assert running["total"] == 1
         assert running["status"] == running["items"][0]["status"] == "RUNNING"
+        manager = http.app.state.tasks
+        kb_id = queued["kbId"]
+        assert http.portal.call(manager.has_active_sync, kb_id)
+        assert http.portal.call(manager.enqueue_folder_sync_if_idle, kb_id) is None
+        assert http.post(f"{kb_url}/sync/async").json()["id"] == queued["id"]
+        assert [task["id"] for task in http.get("/api/tasks").json()] == [queued["id"]]
+        pending = http.post(f"{other_kb_url}/sync/async").json()
+        assert pending["status"] == "PENDING"
+        assert http.portal.call(manager.has_active_sync, pending["kbId"])
+        assert http.portal.call(manager.enqueue_folder_sync_if_idle, pending["kbId"]) is None
+        assert http.post(f"{other_kb_url}/sync/async").json()["id"] == pending["id"]
     finally:
         scan_release.set()
         release.set()
     task = wait_for_task(http, queued["id"])
     assert task["status"] == "COMPLETED"
     assert (task["completed"], task["succeeded"]) == (1, 1)
+    assert wait_for_task(http, pending["id"])["status"] == "COMPLETED"
     assert documents(http, kb_url)["notes.txt"]["id"] == task["items"][0]["docId"]
+    assert counts(sync_summary(http, kb_url)) == (1, 0, 0, 0, 0)
     queued = http.post(f"{kb_url}/sync/async").json()
     task = wait_for_task(http, queued["id"])
     assert (task["completed"], task["skipped"], task["failed"]) == (1, 1, 0)
     assert task["items"][0]["status"] == "SKIPPED"
+    assert sync_summary(http, kb_url)["status"] == "ok"
     assert len(llm.embed_calls) == 1
+    (root / "empty.txt").touch()
+    response = http.post(f"{kb_url}/sync/async")
+    task = wait_for_task(http, response.json()["id"])
+    assert (task["status"], task["failed"]) == ("COMPLETED", 1)
+    summary = sync_summary(http, kb_url)
+    assert (summary["status"], counts(summary)) == ("partial", (0, 0, 0, 1, 1))
+    assert summary["error"].startswith("empty.txt:")
 
 
 def test_failed_file_is_retried_and_duplicates_are_reported(client, tmp_path):
@@ -254,12 +343,71 @@ def test_failed_file_is_retried_and_duplicates_are_reported(client, tmp_path):
     failed = sync(http, kb_url)
     assert counts(failed) == (0, 0, 0, 0, 1)
     assert "original.txt" in failed["errors"][0]
+    summary = sync_summary(http, kb_url)
+    assert (summary["status"], counts(summary), summary["error"]) == (
+        "partial", counts(failed), failed["errors"][0],
+    )
     doc = documents(http, kb_url)["original.txt"]
     assert (doc["id"], doc["status"], doc["chunkCount"]) == (original_id, "FAILED", 0)
     assert not search(http, doc["kbId"], "duplicatecontent")
     original.write_text("恢复部署流程。", encoding="utf-8")
     assert counts(sync(http, kb_url)) == (0, 1, 0, 0, 0)
     assert documents(http, kb_url)["original.txt"]["status"] == "READY"
+
+
+def test_startup_and_periodic_folder_sync_with_clean_shutdown(make_settings, tmp_path):
+    settings = make_settings()
+    llm = FakeLLMClient()
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "initial.txt").write_text("首次同步的报销说明。", encoding="utf-8")
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    with TestClient(create_app(settings=settings, llm_client=llm)) as http:
+        kb_url = create_kb(http, root, syncOnStartup=True)
+        missing_url = create_kb(http, missing, syncOnStartup=True)
+    missing.rmdir()
+
+    def wait_for_sync_task(http, url, expected_tasks):
+        kb_id = url.rsplit("/", 1)[-1]
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            tasks = [task for task in http.get("/api/tasks").json() if task["kbId"] == kb_id]
+            if len(tasks) >= expected_tasks:
+                assert len(tasks) == expected_tasks
+                return wait_for_task(http, tasks[0]["id"])
+            sleep(0.01)
+        pytest.fail(f"知识库 {kb_id} 未创建第 {expected_tasks} 个同步任务")
+
+    app = create_app(settings=settings, llm_client=llm, sync_poll_seconds=0.01)
+    with TestClient(app) as http:
+        manager = app.state.tasks
+        worker, scheduler = manager._worker, manager._scheduler
+        assert worker is not None and scheduler is not None
+        assert wait_for_sync_task(http, kb_url, 1)["status"] == "COMPLETED"
+        assert wait_for_sync_task(http, missing_url, 1)["status"] == "FAILED"
+        error = sync_summary(http, missing_url)
+        assert (error["status"], error["error"]) == ("error", "同步目录不存在或不是有效文件夹")
+        assert set(documents(http, kb_url)) == {"initial.txt"}
+        first_sync = http.get(kb_url).json()["lastSyncedAt"]
+        assert counts(sync_summary(http, kb_url)) == (1, 0, 0, 0, 0)
+
+        (root / "later.txt").write_text("定时发现的部署说明。", encoding="utf-8")
+        kb_id = kb_url.rsplit("/", 1)[-1]
+        assert http.patch(kb_url, json={"syncIntervalMinutes": 5}).status_code == 200
+        with app.state.db.connect() as conn:
+            conn.execute(
+                "UPDATE knowledge_bases SET last_synced_at = ? WHERE id = ?",
+                ((datetime.now(UTC) - timedelta(minutes=6)).isoformat(), kb_id),
+            )
+        assert wait_for_sync_task(http, kb_url, 2)["status"] == "COMPLETED"
+        assert set(documents(http, kb_url)) == {"initial.txt", "later.txt"}
+        assert counts(sync_summary(http, kb_url)) == (1, 0, 0, 1, 0)
+        assert http.get(kb_url).json()["lastSyncedAt"] > first_sync
+        assert len(llm.embed_calls) == 2
+
+    assert worker.cancelled() and scheduler.cancelled()
+    assert manager._worker is manager._scheduler is None
 
 
 def test_folder_sync_skips_links_outside_root(client, tmp_path):

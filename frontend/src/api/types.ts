@@ -62,15 +62,37 @@ export interface ModelTestResponse {
   topScore: number | null;
 }
 
+export interface SyncSummary {
+  added: number;
+  updated: number;
+  deleted: number;
+  unchanged: number;
+  failed: number;
+  status: "ok" | "partial" | "error";
+  error: string | null;
+}
+
 export interface KnowledgeBase {
   id: string;
   name: string;
   description: string;
   syncDir: string | null;
+  syncIntervalMinutes: number | null;
+  syncOnStartup: boolean;
+  lastSyncedAt: string | null;
+  lastSyncSummary: SyncSummary | null;
   documentCount: number;
   chunkCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface KnowledgeBaseInput {
+  name: string;
+  description?: string;
+  syncDir?: string | null;
+  syncIntervalMinutes?: number | null;
+  syncOnStartup?: boolean;
 }
 
 export interface DocumentItem {
@@ -209,6 +231,17 @@ export interface SearchResponse {
   filteredOutCount: number;
   retrievalMs: number;
   rerankMs: number;
+}
+
+export function formatSyncSummary(summary: SyncSummary): string {
+  if (summary.status === "error") return "上次同步失败";
+  const parts = [
+    summary.added > 0 ? `新增 ${summary.added}` : "",
+    summary.updated > 0 ? `更新 ${summary.updated}` : "",
+    summary.deleted > 0 ? `删除 ${summary.deleted}` : "",
+    summary.failed > 0 ? `失败 ${summary.failed}` : "",
+  ].filter(Boolean);
+  return `上次同步：${parts.join("、") || "无变更"}`;
 }
 
 export function formatLocatorText(locator: Record<string, unknown>): string {

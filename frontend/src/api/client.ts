@@ -4,6 +4,7 @@ import type {
   DocumentItem,
   FolderSyncResult,
   KnowledgeBase,
+  KnowledgeBaseInput,
   MessageItem,
   ModelSettings,
   ModelSettingsUpdate,
@@ -52,9 +53,12 @@ export const api = {
 
   // Knowledge Bases
   listKbs: () => request<KnowledgeBase[]>("/api/knowledge-bases"),
-  createKb: (name: string, description: string, syncDir?: string | null) =>
-    request<KnowledgeBase>("/api/knowledge-bases", jsonInit("POST", { name, description, syncDir })),
-  updateKb: (kbId: string, patch: Partial<Pick<KnowledgeBase, "name" | "description" | "syncDir">>) =>
+  createKb: (payload: KnowledgeBaseInput) =>
+    request<KnowledgeBase>("/api/knowledge-bases", jsonInit("POST", payload)),
+  updateKb: (
+    kbId: string,
+    patch: Partial<Omit<KnowledgeBaseInput, "syncOnStartup">> & { syncOnStartup?: boolean | null },
+  ) =>
     request<KnowledgeBase>(`/api/knowledge-bases/${kbId}`, jsonInit("PATCH", patch)),
   deleteKb: (kbId: string) =>
     request<void>(`/api/knowledge-bases/${kbId}`, { method: "DELETE" }),

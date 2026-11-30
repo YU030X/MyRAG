@@ -155,6 +155,7 @@ def create_app(
     frontend_dist: Path | None = None,
     *,
     reranker: Reranker | None = None,
+    sync_poll_seconds: float = 30.0,
 ) -> FastAPI:
     cfg = settings or get_settings()
     db = Database(cfg.db_path)
@@ -179,7 +180,9 @@ def create_app(
             app.state.reranker = runtime.reranker
             app.state.owns_reranker = reranker is None
             app.state.index_lock = asyncio.Lock()
-            tasks = TaskManager(db, app.state.vector_cache, indexing)
+            tasks = TaskManager(
+                db, app.state.vector_cache, indexing, sync_poll_seconds=sync_poll_seconds
+            )
             app.state.tasks = tasks
             tasks.start()
             try:
@@ -446,29 +449,9 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
     )
     async def create_kb(body: KnowledgeBaseCreate, request: Request) -> KnowledgeBaseOut:
-        database: Database = request.app.state.db
         sync_dir = await asyncio.to_thread(normalize_sync_dir, body.sync_dir)
-        kb_id = str(uuid.uuid4())
-        now = utc_now()
-        with database.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO knowledge_bases (
-                    id, name, description, sync_dir, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (kb_id, body.name.strip(), body.description.strip(), sync_dir, now, now),
-            )
-        return KnowledgeBaseOut(
-            id=kb_id,
-            name=body.name.strip(),
-            description=body.description.strip(),
-            sync_dir=sync_dir,
-            document_count=0,
-            chunk_count=0,
-            created_at=now,
-            updated_at=now,
+        return services.create_knowledge_base(
+            request.app.state.db, body=body, sync_dir=sync_dir
         )
 
     @app.get("/api/knowledge-bases/{kb_id}", response_model=KnowledgeBaseOut)
@@ -479,17 +462,13 @@ def create_app(
     async def update_kb(
         kb_id: str, body: KnowledgeBaseUpdate, request: Request
     ) -> KnowledgeBaseOut:
-        update_sync_dir = "sync_dir" in body.model_fields_set
-        if update_sync_dir:
+        if "sync_dir" in body.model_fields_set:
             async with indexing():
                 sync_dir = await asyncio.to_thread(normalize_sync_dir, body.sync_dir)
                 return services.update_knowledge_base(
-                    db, kb_id=kb_id, name=body.name, description=body.description,
-                    sync_dir=sync_dir, update_sync_dir=True,
+                    db, kb_id=kb_id, body=body, sync_dir=sync_dir,
                 )
-        return services.update_knowledge_base(
-            db, kb_id=kb_id, name=body.name, description=body.description
-        )
+        return services.update_knowledge_base(db, kb_id=kb_id, body=body)
 
     @app.post("/api/knowledge-bases/{kb_id}/sync", response_model=FolderSyncResultOut)
     async def sync_kb(kb_id: str, request: Request) -> FolderSyncResultOut:

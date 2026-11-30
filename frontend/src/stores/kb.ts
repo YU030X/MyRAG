@@ -2,7 +2,7 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 
 import { api } from "@/api/client";
-import type { KnowledgeBase, SystemStatus } from "@/api/types";
+import type { KnowledgeBase, KnowledgeBaseInput, SystemStatus } from "@/api/types";
 
 export const useKbStore = defineStore("kb", () => {
   const status = ref<SystemStatus | null>(null);
@@ -10,6 +10,7 @@ export const useKbStore = defineStore("kb", () => {
   const activeKbId = ref("");
   const loading = ref(false);
   const error = ref("");
+  let loadId = 0;
 
   async function refreshStatus(): Promise<void> {
     try {
@@ -20,27 +21,25 @@ export const useKbStore = defineStore("kb", () => {
   }
 
   async function loadKbs(): Promise<void> {
+    const id = ++loadId;
     loading.value = true;
     error.value = "";
     try {
       const list = await api.listKbs();
+      if (id !== loadId) return;
       kbs.value = list;
       if (!activeKbId.value || !list.some((kb) => kb.id === activeKbId.value)) {
         activeKbId.value = list[0]?.id ?? "";
       }
     } catch (err) {
-      error.value = err instanceof Error ? err.message : "加载知识库失败";
+      if (id === loadId) error.value = err instanceof Error ? err.message : "加载知识库失败";
     } finally {
-      loading.value = false;
+      if (id === loadId) loading.value = false;
     }
   }
 
-  async function createKb(
-    name: string,
-    description: string,
-    syncDir?: string | null,
-  ): Promise<KnowledgeBase> {
-    const created = await api.createKb(name, description, syncDir);
+  async function createKb(payload: KnowledgeBaseInput): Promise<KnowledgeBase> {
+    const created = await api.createKb(payload);
     await loadKbs();
     activeKbId.value = created.id;
     return created;

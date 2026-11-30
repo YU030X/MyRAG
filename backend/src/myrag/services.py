@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from sqlite3 import Connection, Row
 from typing import Literal
 
@@ -12,9 +13,12 @@ from myrag.models import (
     ChunkContextOut,
     ChunkOut,
     DocumentOut,
+    KnowledgeBaseCreate,
     KnowledgeBaseOut,
+    KnowledgeBaseUpdate,
     SearchCandidateOut,
     SearchResponse,
+    SyncSummaryOut,
 )
 from myrag.retrieval import VectorIndexCache, search_chunks
 
@@ -36,12 +40,20 @@ FROM chunks AS c
 """
 
 
+def _row_to_knowledge_base(row: Row) -> KnowledgeBaseOut:
+    data = dict(row)
+    summary = data.pop("last_sync_summary_json")
+    if summary is not None:
+        data["last_sync_summary"] = SyncSummaryOut.model_validate_json(summary)
+    return KnowledgeBaseOut.model_validate(data)
+
+
 def list_knowledge_bases(db: Database) -> list[KnowledgeBaseOut]:
     with db.connect() as conn:
         rows = conn.execute(
             _KNOWLEDGE_BASE_STATS + "GROUP BY kb.id ORDER BY kb.updated_at DESC"
         ).fetchall()
-    return [KnowledgeBaseOut.model_validate(dict(row)) for row in rows]
+    return [_row_to_knowledge_base(row) for row in rows]
 
 
 def _get_knowledge_base(conn: Connection, kb_id: str) -> KnowledgeBaseOut:
@@ -50,7 +62,7 @@ def _get_knowledge_base(conn: Connection, kb_id: str) -> KnowledgeBaseOut:
     ).fetchone()
     if row is None:
         raise NotFoundError("知识库不存在")
-    return KnowledgeBaseOut.model_validate(dict(row))
+    return _row_to_knowledge_base(row)
 
 
 def get_knowledge_base(db: Database, *, kb_id: str) -> KnowledgeBaseOut:
@@ -58,28 +70,64 @@ def get_knowledge_base(db: Database, *, kb_id: str) -> KnowledgeBaseOut:
         return _get_knowledge_base(conn, kb_id)
 
 
-def update_knowledge_base(
-    db: Database,
-    *,
-    kb_id: str,
-    name: str | None,
-    description: str | None,
-    sync_dir: str | None = None,
-    update_sync_dir: bool = False,
+def create_knowledge_base(
+    db: Database, *, body: KnowledgeBaseCreate, sync_dir: str | None
 ) -> KnowledgeBaseOut:
+    kb_id = str(uuid.uuid4())
+    now = utc_now()
     with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO knowledge_bases (
+                id, name, description, sync_dir, sync_interval_minutes, sync_on_startup,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                kb_id, body.name.strip(), body.description.strip(), sync_dir,
+                (body.sync_interval_minutes or None) if sync_dir else None,
+                bool(sync_dir and body.sync_on_startup), now, now,
+            ),
+        )
+        return _get_knowledge_base(conn, kb_id)
+
+
+def update_knowledge_base(
+    db: Database, *, kb_id: str, body: KnowledgeBaseUpdate, sync_dir: str | None = None
+) -> KnowledgeBaseOut:
+    fields = body.model_fields_set
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute(
+            "SELECT sync_dir, sync_interval_minutes, sync_on_startup "
+            "FROM knowledge_bases WHERE id = ?",
+            (kb_id,),
+        ).fetchone()
+        if current is None:
+            raise NotFoundError("知识库不存在")
+        if "sync_dir" not in fields:
+            sync_dir = current["sync_dir"]
+        interval = (
+            body.sync_interval_minutes if "sync_interval_minutes" in fields
+            else current["sync_interval_minutes"]
+        )
+        on_startup = (
+            body.sync_on_startup if "sync_on_startup" in fields else current["sync_on_startup"]
+        )
         conn.execute(
             """
             UPDATE knowledge_bases
             SET name = COALESCE(?, name), description = COALESCE(?, description),
-                sync_dir = CASE WHEN ? THEN ? ELSE sync_dir END, updated_at = ?
+                sync_dir = ?, sync_interval_minutes = ?, sync_on_startup = ?, updated_at = ?
             WHERE id = ?
             """,
             (
-                name.strip() if name is not None else None,
-                description.strip() if description is not None else None,
-                update_sync_dir,
+                body.name.strip() if body.name is not None else None,
+                body.description.strip() if body.description is not None else None,
                 sync_dir,
+                (interval or None) if sync_dir else None,
+                bool(sync_dir and on_startup),
                 utc_now(),
                 kb_id,
             ),

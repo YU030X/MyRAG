@@ -30,12 +30,26 @@ class KnowledgeBaseCreate(ApiModel):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
     sync_dir: str | None = Field(default=None, max_length=1000)
+    sync_interval_minutes: int | None = Field(default=None, ge=0, le=1440)
+    sync_on_startup: bool = False
 
 
 class KnowledgeBaseUpdate(ApiModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=500)
     sync_dir: str | None = Field(default=None, max_length=1000)
+    sync_interval_minutes: int | None = Field(default=None, ge=0, le=1440)
+    sync_on_startup: bool | None = None
+
+
+class SyncSummaryOut(ApiModel):
+    added: int = 0
+    updated: int = 0
+    deleted: int = 0
+    unchanged: int = 0
+    failed: int = 0
+    status: Literal["ok", "partial", "error"] = "ok"
+    error: str | None = None
 
 
 class KnowledgeBaseOut(ApiModel):
@@ -43,6 +57,10 @@ class KnowledgeBaseOut(ApiModel):
     name: str
     description: str
     sync_dir: str | None = None
+    sync_interval_minutes: int | None = None
+    sync_on_startup: bool = False
+    last_synced_at: str | None = None
+    last_sync_summary: SyncSummaryOut | None = None
     document_count: int
     chunk_count: int
     created_at: str

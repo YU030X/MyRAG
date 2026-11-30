@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import {
   DownloadIcon,
   EyeIcon,
@@ -12,7 +12,7 @@ import {
   UploadIcon,
 } from "@lucide/vue";
 
-import { formatLocatorText, type DocumentItem, type TaskOut } from "@/api/types";
+import { formatLocatorText, formatSyncSummary, type DocumentItem, type TaskOut } from "@/api/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -59,6 +59,8 @@ const statusLabels: Record<DocumentItem["status"], string> = {
 };
 
 const activeKb = computed(() => kbs.value.find((k) => k.id === activeKbId.value) ?? null);
+
+onMounted(() => void kbStore.loadKbs());
 
 const taskPct = computed(() => {
   if (!task.value || task.value.total <= 0) return 0;
@@ -168,6 +170,17 @@ function statusPillClass(status: DocumentItem["status"]): string {
         <h1 class="text-2xl font-semibold tracking-tight">文档管理</h1>
         <p v-if="activeKb?.description" class="mt-1 text-[13.5px] text-muted-foreground">
           {{ activeKb.description }}
+        </p>
+        <p
+          v-if="activeKb?.lastSyncedAt || activeKb?.lastSyncSummary"
+          class="mt-1 flex flex-wrap gap-x-2 text-xs text-muted-foreground"
+          :title="activeKb.lastSyncSummary?.error ?? undefined"
+        >
+          <span v-if="activeKb.lastSyncSummary">{{ formatSyncSummary(activeKb.lastSyncSummary) }}</span>
+          <span v-else>上次同步</span>
+          <time v-if="activeKb.lastSyncedAt" :datetime="activeKb.lastSyncedAt">
+            {{ new Date(activeKb.lastSyncedAt).toLocaleString() }}
+          </time>
         </p>
       </div>
 

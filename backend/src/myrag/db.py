@@ -13,6 +13,10 @@ CREATE TABLE IF NOT EXISTS knowledge_bases (
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     sync_dir TEXT,
+    sync_interval_minutes INTEGER,
+    sync_on_startup INTEGER NOT NULL DEFAULT 0,
+    last_synced_at TEXT,
+    last_sync_summary_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -127,8 +131,15 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_documents_kb_hash ON documents(kb_id, content_hash)"
             )
             kb_columns = {row["name"] for row in conn.execute("PRAGMA table_info(knowledge_bases)")}
-            if "sync_dir" not in kb_columns:
-                conn.execute("ALTER TABLE knowledge_bases ADD COLUMN sync_dir TEXT")
+            for column, definition in (
+                ("sync_dir", "TEXT"),
+                ("sync_interval_minutes", "INTEGER"),
+                ("sync_on_startup", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_synced_at", "TEXT"),
+                ("last_sync_summary_json", "TEXT"),
+            ):
+                if column not in kb_columns:
+                    conn.execute(f"ALTER TABLE knowledge_bases ADD COLUMN {column} {definition}")
             doc_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
             if "source_rel_path" not in doc_columns:
                 conn.execute("ALTER TABLE documents ADD COLUMN source_rel_path TEXT")

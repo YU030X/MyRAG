@@ -2,13 +2,29 @@
 
 **轻量、零外部依赖的个人本地 RAG 知识库引擎。**
 
-基于单进程 `FastAPI + SQLite (WAL / FTS5 / BLOB) + NumPy + Vue 3 SPA` 构建，一条命令启动，无需 Docker、独立向量数据库或 Redis。同时提供 **Web 工作台（REST / SSE）** 与 **标准 MCP Server（`stdio` / Streamable HTTP）** 双入口。
+基于单进程 `FastAPI + SQLite (WAL / FTS5 / BLOB) + NumPy + Vue 3 SPA` 构建，一条命令启动。同时提供 **Web 工作台（REST / SSE）** 与 **标准 MCP Server（`stdio` / Streamable HTTP）** 双入口。
 
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)
 ![SQLite FTS5](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?logo=sqlite&logoColor=white)
 ![Vue 3](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vue.js&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-181817)
+
+---
+
+## 界面预览
+
+**问答工作台（浅色模式：白盒时间轴 Trace + 行内引用与原文高亮抽屉）**
+
+![MyRAG 问答工作台浅色模式](assets/screenshots/chat-light.png)
+
+| 深色模式问答 | 知识库管理与自动增量同步 |
+| --- | --- |
+| ![MyRAG 问答工作台深色模式](assets/screenshots/chat-dark.png) | ![MyRAG 知识库管理](assets/screenshots/knowledge-bases.png) |
+
+**模型设置（Reranker 刻度校准滑块与 Contextual Retrieval 开关）**
+
+![MyRAG 模型设置](assets/screenshots/settings.png)
 
 ---
 
@@ -80,6 +96,7 @@
 
 ```text
 .
+├── assets/screenshots/      # README 界面预览截图
 ├── backend/src/myrag/       # FastAPI 应用、SQLite 存储、分块、入库、检索、问答、任务队列与 MCP Server
 ├── frontend/                # Vue 3 + TypeScript + Tailwind CSS v4 + Pinia 单页应用
 ├── eval/                    # 8 篇内置语料、40 条正负样本评测集、离线/线上评测与万级向量压测脚本

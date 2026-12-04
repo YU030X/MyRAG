@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { storeToRefs } from "pinia";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { BookOpenIcon, CheckIcon, ChevronDownIcon, DownloadIcon, SearchIcon, SlidersHorizontalIcon } from "@lucide/vue";
+import {
+  BookOpenIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  DownloadIcon,
+  FileJson2Icon,
+  MoreHorizontalIcon,
+  SearchIcon,
+  SlidersHorizontalIcon,
+} from "@lucide/vue";
 
 import { api, downloadConversationMarkdown } from "@/api/client";
 import type { DocumentItem, MessageFeedback, SearchFilters } from "@/api/types";
@@ -9,6 +18,12 @@ import CitationPanel from "@/components/CitationPanel.vue";
 import TraceCard from "@/components/TraceCard.vue";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { citationIdMap, renderMarkdown } from "@/lib/markdown";
 import { useChatStore } from "@/stores/chat";
 import { useKbStore } from "@/stores/kb";
@@ -319,31 +334,37 @@ defineExpose({ focusInput });
         <span class="truncate text-sm font-semibold">
           {{ activeConversation?.title || "新对话" }}
         </span>
-        <div class="flex shrink-0 items-center gap-1">
-          <Button
-            v-if="activeConversation && messages.length > 0"
-            variant="ghost"
-            size="sm"
-            type="button"
-            class="text-muted-foreground"
-            :disabled="exporting"
-            @click="exportConversation"
-          >
-            <DownloadIcon class="size-3.5" />
-            导出 Markdown
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            type="button"
-            class="text-muted-foreground"
-            :disabled="exportingFeedback"
-            @click="exportFeedbackDataset"
-          >
-            <DownloadIcon class="size-3.5" />
-            导出偏差评测集
-          </Button>
-        </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger as-child>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              type="button"
+              class="shrink-0 text-muted-foreground hover:text-foreground"
+              aria-label="更多操作"
+              title="更多操作"
+            >
+              <MoreHorizontalIcon class="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" class="w-44">
+            <DropdownMenuItem
+              v-if="activeConversation && messages.length > 0"
+              :disabled="exporting"
+              @select="exportConversation"
+            >
+              <DownloadIcon class="size-3.5" />
+              导出 Markdown
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              :disabled="exportingFeedback"
+              @select="exportFeedbackDataset"
+            >
+              <FileJson2Icon class="size-3.5" />
+              导出偏差评测集
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </header>
 
       <div
